@@ -1,0 +1,213 @@
+import os
+import socket
+import logging
+from typing import Dict, List, Optional, Any
+import mysql.connector
+from mysql.connector import Error as MySQLError
+from tabulate import tabulate
+
+logger = logging.getLogger(__name__)
+
+# Значения по умолчанию для настроек
+DEFAULT_CONFIG = {
+    'host': 'MES1',
+    'user': 'xampp',
+    'password': '43FPa!29S8HQeAW',
+    'database': 'coordinator',
+    'charset': 'cp1251',
+    'serial': '004'
+}
+
+
+def read_or_create_settings(settings_file='settings.cfg') -> Dict[str, str]:
+    """Читает/создаёт файл настроек settings.cfg."""
+    config = {}
+    if os.path.exists(settings_file):
+        with open(settings_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if '=' in line and not line.startswith('#'):
+                    key, value = line.split('=', 1)
+                    config[key.strip()] = value.strip()
+
+    updated = False
+    for key, default_value in DEFAULT_CONFIG.items():
+        if key not in config:
+            config[key] = default_value
+            updated = True
+
+    if updated or not os.path.exists(settings_file):
+        with open(settings_file, 'w', encoding='utf-8') as f:
+            for key, value in config.items():
+                f.write(f"{key}={value}\n")
+        logger.info(f"Файл настроек {settings_file} обновлён/создан.")
+
+    return config
+
+
+def get_local_ip() -> str:
+    """Возвращает локальный IP-адрес (не 127.0.0.1)."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return socket.gethostbyname(socket.gethostname())
+
+
+def get_machine_type(mysql_conn, serial: str) -> Optional[int]:
+    """Ищет запись в таблице machines по Serial_N, возвращает M_Type или None."""
+    cursor = mysql_conn.cursor()
+    cursor.execute("SELECT M_Type FROM machines WHERE Serial_N = %s", (serial,))
+    row = cursor.fetchone()
+    cursor.close()
+    return row[0] if row else None
+
+
+def get_program_options_type(mysql_conn, machine_type: int) -> List[Dict[str, Any]]:
+    """Возвращает все записи из program_options_type для данного Type (ID)."""
+    cursor = mysql_conn.cursor(dictionary=True)
+    cursor.execute("SELECT ID, Parametr, Value FROM program_options_type WHERE ID = %s", (machine_type,))
+    rows = cursor.fetchall()
+    cursor.close()
+    logger.debug(f"Для machine_type={machine_type} найдено {len(rows)} записей в program_options_type")
+    return rows
+
+
+def get_program_options_id(mysql_conn, serial: str, ip: str) -> Optional[int]:
+    """Проверяет наличие записи в program_options_id с данным serial и ip, возвращает ID или None."""
+    cursor = mysql_conn.cursor()
+    cursor.execute("SELECT ID FROM program_options_id WHERE Serial = %s AND IP = %s", (serial, ip))
+    row = cursor.fetchone()
+    cursor.close()
+    return row[0] if row else None
+
+
+def create_program_options_id(mysql_conn, serial: str, ip: str, machine_type: int) -> int:
+    """Создаёт запись в program_options_id, возвращает новый ID."""
+    cursor = mysql_conn.cursor()
+    cursor.execute("""
+        INSERT INTO program_options_id (Type, IP, Serial, Machine_Type)
+        VALUES (%s, %s, %s, %s)
+    """, (machine_type, ip, serial, machine_type))
+    mysql_conn.commit()
+    new_id = cursor.lastrowid
+    cursor.close()
+    logger.info(f"Создана запись в program_options_id с ID={new_id}")
+    return new_id
+
+
+def copy_options_to_service(mysql_conn, options_id: int, type_rows: List[Dict[str, Any]]):
+    """Копирует записи из program_options_type в program_options_service для данного options_id."""
+    cursor = mysql_conn.cursor()
+    inserted = 0
+    for row in type_rows:
+        try:
+            cursor.execute("""
+                INSERT INTO program_options_service (ID, Parametr, Value)
+                VALUES (%s, %s, %s)
+            """, (options_id, row['Parametr'], row['Value']))
+            inserted += 1
+        except MySQLError as e:
+            logger.error(f"Ошибка при вставке параметра Parametr={row['Parametr']} для ID={options_id}: {e}")
+    mysql_conn.commit()
+    cursor.close()
+    logger.info(f"Скопировано {inserted} из {len(type_rows)} параметров в program_options_service для ID={options_id}")
+
+
+def get_options_service(mysql_conn, options_id: int) -> List[Dict[str, Any]]:
+    """Возвращает все записи из program_options_service для данного ID."""
+    cursor = mysql_conn.cursor(dictionary=True)
+    cursor.execute("SELECT Parametr, Value FROM program_options_service WHERE ID = %s", (options_id,))
+    rows = cursor.fetchall()
+    cursor.close()
+    return rows
+
+
+def get_parameter_name(mysql_conn, param_id: int) -> Optional[str]:
+    """Возвращает имя параметра из program_options_parameters по ID."""
+    cursor = mysql_conn.cursor()
+    cursor.execute("SELECT Name FROM program_options_parameters WHERE ID = %s", (param_id,))
+    row = cursor.fetchone()
+    cursor.close()
+    return row[0] if row else None
+
+
+def load_settings(mysql_conn, serial: str) -> Dict[str, Any]:
+    """
+    Загружает настройки из MySQL, используя переданный серийный номер.
+    Гарантирует наличие записей в program_options_service для найденного options_id.
+    Возвращает словарь {название_параметра: значение} плюс служебные поля.
+    """
+    logger.info(f"Серийный номер установки: {serial}")
+    ip = get_local_ip()
+    logger.info(f"IP адрес ПК: {ip}")
+
+    options_id = get_program_options_id(mysql_conn, serial, ip)
+    machine_type = None
+
+    if options_id is None:
+        # Нет записи в program_options_id – создаём новую
+        machine_type = get_machine_type(mysql_conn, serial)
+        if machine_type is None:
+            raise ValueError(f"Серийный номер {serial} не найден в таблице machines")
+        logger.info(f"Тип установки (M_Type): {machine_type}")
+
+        options_id = create_program_options_id(mysql_conn, serial, ip, machine_type)
+
+        type_rows = get_program_options_type(mysql_conn, machine_type)
+        if type_rows:
+            copy_options_to_service(mysql_conn, options_id, type_rows)
+        else:
+            logger.warning(f"Для типа {machine_type} нет записей в program_options_type")
+    else:
+        logger.info(f"Найдена существующая запись в program_options_id с ID={options_id}")
+        service_rows = get_options_service(mysql_conn, options_id)
+        if not service_rows:
+            logger.info(f"Для options_id={options_id} нет записей в program_options_service. Копируем из шаблона.")
+            # Получаем Machine_Type из program_options_id
+            cursor = mysql_conn.cursor()
+            cursor.execute("SELECT Machine_Type FROM program_options_id WHERE ID = %s", (options_id,))
+            row = cursor.fetchone()
+            cursor.close()
+            if row and row[0] is not None:
+                machine_type = row[0]
+            else:
+                # Если в program_options_id нет типа, берём из machines по серийному номеру
+                machine_type = get_machine_type(mysql_conn, serial)
+                if machine_type is None:
+                    raise ValueError(f"Не удалось определить тип установки для options_id={options_id}")
+
+            logger.info(f"Тип установки: {machine_type}")
+            type_rows = get_program_options_type(mysql_conn, machine_type)
+            if type_rows:
+                copy_options_to_service(mysql_conn, options_id, type_rows)
+            else:
+                logger.warning(f"Для типа {machine_type} нет записей в program_options_type")
+            # После копирования снова получаем записи
+            service_rows = get_options_service(mysql_conn, options_id)
+
+    # service_rows теперь гарантированно содержит актуальные настройки (или пусто)
+    settings = {}
+    table_data = []
+    for row in service_rows:
+        param_id = row['Parametr']
+        value = row['Value']
+        name = get_parameter_name(mysql_conn, param_id) or f"param_{param_id}"
+        settings[name] = value
+        table_data.append([name, value])
+
+    if table_data:
+        print("\n" + "="*60)
+        print("ЗАГРУЖЕННЫЕ НАСТРОЙКИ")
+        print(tabulate(table_data, headers=["Параметр", "Значение"], tablefmt="grid"))
+        print("="*60 + "\n")
+    else:
+        logger.warning("Нет параметров для отображения")
+
+    settings['_options_id'] = options_id
+    settings['_serial'] = serial
+    settings['_ip'] = ip
+    return settings
