@@ -136,11 +136,6 @@ def get_parameter_name(mysql_conn, param_id: int) -> Optional[str]:
 
 
 def load_settings(mysql_conn, serial: str) -> Dict[str, Any]:
-    """
-    Загружает настройки из MySQL, используя переданный серийный номер.
-    Гарантирует наличие записей в program_options_service для найденного options_id.
-    Возвращает словарь {название_параметра: значение} плюс служебные поля.
-    """
     logger.info(f"Серийный номер установки: {serial}")
     ip = get_local_ip()
     logger.info(f"IP адрес ПК: {ip}")
@@ -164,32 +159,32 @@ def load_settings(mysql_conn, serial: str) -> Dict[str, Any]:
             logger.warning(f"Для типа {machine_type} нет записей в program_options_type")
     else:
         logger.info(f"Найдена существующая запись в program_options_id с ID={options_id}")
+
+    # Теперь всегда получаем service_rows для данного options_id
+    service_rows = get_options_service(mysql_conn, options_id)
+    if not service_rows:
+        logger.info(f"Для options_id={options_id} нет записей в program_options_service. Копируем из шаблона.")
+        # Получаем Machine_Type (из program_options_id или из machines)
+        cursor = mysql_conn.cursor()
+        cursor.execute("SELECT Machine_Type FROM program_options_id WHERE ID = %s", (options_id,))
+        row = cursor.fetchone()
+        cursor.close()
+        if row and row[0] is not None:
+            machine_type = row[0]
+        else:
+            machine_type = get_machine_type(mysql_conn, serial)
+            if machine_type is None:
+                raise ValueError(f"Не удалось определить тип установки для options_id={options_id}")
+
+        logger.info(f"Тип установки: {machine_type}")
+        type_rows = get_program_options_type(mysql_conn, machine_type)
+        if type_rows:
+            copy_options_to_service(mysql_conn, options_id, type_rows)
+        else:
+            logger.warning(f"Для типа {machine_type} нет записей в program_options_type")
+        # После копирования снова получаем записи
         service_rows = get_options_service(mysql_conn, options_id)
-        if not service_rows:
-            logger.info(f"Для options_id={options_id} нет записей в program_options_service. Копируем из шаблона.")
-            # Получаем Machine_Type из program_options_id
-            cursor = mysql_conn.cursor()
-            cursor.execute("SELECT Machine_Type FROM program_options_id WHERE ID = %s", (options_id,))
-            row = cursor.fetchone()
-            cursor.close()
-            if row and row[0] is not None:
-                machine_type = row[0]
-            else:
-                # Если в program_options_id нет типа, берём из machines по серийному номеру
-                machine_type = get_machine_type(mysql_conn, serial)
-                if machine_type is None:
-                    raise ValueError(f"Не удалось определить тип установки для options_id={options_id}")
 
-            logger.info(f"Тип установки: {machine_type}")
-            type_rows = get_program_options_type(mysql_conn, machine_type)
-            if type_rows:
-                copy_options_to_service(mysql_conn, options_id, type_rows)
-            else:
-                logger.warning(f"Для типа {machine_type} нет записей в program_options_type")
-            # После копирования снова получаем записи
-            service_rows = get_options_service(mysql_conn, options_id)
-
-    # service_rows теперь гарантированно содержит актуальные настройки (или пусто)
     settings = {}
     table_data = []
     for row in service_rows:
