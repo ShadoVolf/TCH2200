@@ -440,6 +440,19 @@ def create_app(config: dict) -> FastAPI:
         logger.info("Запуск синхронизации вручную из веб-интерфейса")
         return RedirectResponse("/", status_code=302)
 
+    @app.post("/cleanup/now")
+    async def cleanup_now(request: Request):
+        """Ручная очистка SQLite-данных старше cleanup_retention_days (админ)."""
+        require_admin(request)
+        worker = get_worker()
+        if worker is None or not worker.trigger_cleanup():
+            raise HTTPException(status_code=409,
+                                detail="Фоновая синхронизация не запущена — "
+                                       "очистка выполняется её воркером "
+                                       "(или используйте tools/cleanup_now.py)")
+        logger.info("Запуск очистки SQLite вручную из веб-интерфейса")
+        return RedirectResponse("/", status_code=302)
+
     return app
 
 

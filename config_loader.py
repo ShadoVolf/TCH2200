@@ -39,6 +39,12 @@ DEFAULT_CONFIG = {
     # --- Запись измерений ---
     'sqlite_timeout': '3',      # сек. ожидания блокировки SQLite (read-only)
     'sync_state_file': 'sync_state.json',
+    # --- Очистка SQLite-данных старше N дней (retention) ---
+    'cleanup_enabled': '1',          # включить автоматическую очистку
+    'cleanup_retention_days': '15',  # хранить данные не старше 15 дней
+    'cleanup_interval_hours': '24',  # периодичность очистки, часов
+    'cleanup_remove_empty_dirs': '1',  # удалять каталоги партий целиком
+    'cleanup_vacuum': '0',           # VACUUM после удаления (только при остановленном ПО станка)
 }
 
 

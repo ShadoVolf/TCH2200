@@ -1,5 +1,4 @@
 import os
-import re
 import glob
 import json
 import sqlite3
@@ -11,8 +10,10 @@ import mysql.connector
 from mysql.connector import Error as MySQLError
 from tabulate import tabulate
 from collections import Counter
-from config_loader import read_or_create_settings, load_settings
+from config_loader import get_bool, get_int, read_or_create_settings, load_settings
 from sync_config import create_config_tables, sync_config_from_sqlite
+from sqlite_cleanup import (DIRNAME_PATTERN, cleanup_details, cleanup_sqlite,
+                            file_signature, stats_summary)
 from mail_logger import MailLoggingHandler, init_mail_logger
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -24,9 +25,6 @@ PROGRESS_BAR_LENGTH = 20
 # Таймаут ожидания блокировки SQLite при чтении файлов станка (сек).
 # Переопределяется из settings.cfg (sqlite_timeout) в main().
 SQLITE_TIMEOUT = 3.0
-
-# Исправленное регулярное выражение
-DIRNAME_PATTERN = re.compile(r'^(\d+)\s+(\d{4}_\d{2}_\d{2})\s+(.+)$')
 
 
 def set_sqlite_timeout(seconds) -> None:
@@ -63,12 +61,6 @@ def save_file_state(state_file, state) -> None:
         os.replace(tmp, state_file)
     except OSError as e:
         logger.warning(f"Не удалось сохранить кэш файлов {state_file}: {e}")
-
-
-def file_signature(path):
-    """Сигнатура файла (mtime, size) для отслеживания изменений."""
-    st = os.stat(path)
-    return [round(st.st_mtime, 3), st.st_size]
 
 
 def open_sqlite_readonly(db_path):
@@ -660,6 +652,39 @@ def get_machine_id_by_serial(mysql_conn, serial):
     return row[0] if row else None
 
 
+def _run_retention_cleanup(config, settings, file_state, state_file,
+                           root_path, mail, cleanup_state) -> None:
+    """Очистка SQLite-данных старше cleanup_retention_days (консольный режим).
+
+    Выполняется не чаще cleanup_interval_hours часов; работает по тому же
+    кэшу file_state, что и синхронизация: удаляются только полностью
+    синхронизированные файлы. Результат отправляется в почтовый лог.
+    """
+    if not get_bool(config, "cleanup_enabled", True):
+        return
+    interval_h = max(1, get_int(config, "cleanup_interval_hours", 24) or 24)
+    if time.monotonic() - cleanup_state["last"] < interval_h * 3600:
+        return
+    cleanup_state["last"] = time.monotonic()  # отсчёт от попытки
+    stats = cleanup_sqlite(
+        root_path, file_state,
+        retention_days=max(1, get_int(config, "cleanup_retention_days", 15) or 15),
+        remove_empty_dirs=get_bool(config, "cleanup_remove_empty_dirs", True),
+        vacuum=get_bool(config, "cleanup_vacuum", False),
+        sqlite_timeout=get_int(config, "sqlite_timeout", 3) or 3)
+    save_file_state(state_file, file_state)
+    logger.info(f"Очистка SQLite завершена: {stats_summary(stats)}")
+    if mail is not None:
+        if stats.get("errors"):
+            mail.error("Очистка SQLite: ошибки", cleanup_details(stats))
+        elif stats.get("locked_files"):
+            mail.warning("Очистка SQLite: файлы заняты ПО станка",
+                         cleanup_details(stats))
+        if (stats.get("measurements_deleted") or stats.get("runs_deleted")
+                or stats.get("dirs_removed")):
+            mail.info("Очистка SQLite выполнена", cleanup_details(stats))
+
+
 def main():
     config = read_or_create_settings('settings.cfg')
     sql_config = {k: config[k] for k in ['host', 'user', 'password', 'database', 'charset']}
@@ -725,6 +750,8 @@ def main():
     # Создание таблиц конфигурации
     create_config_tables(mysql_conn, serial)
     print("🚀 Старт сканирования")
+    _cleanup_state = {"last": 0.0}  # время последней попытки очистки SQLite
+    file_state = {}
     if mail is not None:
         mail.info("Запуск синхронизации",
                   f"Серийный номер: {serial}\n"
@@ -763,6 +790,14 @@ def main():
                 sync_config_from_sqlite(mysql_conn, settings, serial)
             except Exception as e:
                 logger.error(f"Ошибка синхронизации конфигурации: {e}")
+
+            # Очистка SQLite-данных старше cleanup_retention_days
+            # (по умолчанию 15 дней, раз в cleanup_interval_hours часов)
+            try:
+                _run_retention_cleanup(config, settings, file_state, state_file,
+                                       root_path, mail, _cleanup_state)
+            except Exception as e:
+                logger.error(f"Ошибка очистки SQLite: {e}")
 
             total_added = sum(v for k, v in global_stats.items() if k != 'skipped_files')
 

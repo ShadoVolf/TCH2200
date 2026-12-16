@@ -9,7 +9,10 @@
   «Обзор» и JSON /api/status;
 * сохраняет кэш обработанных файлов (sync_state.json), поэтому каждый
   цикл перечитывает только новые/изменённые item.*.db — задержки записи
-  больше не растут с ростом объёма данных.
+  больше не растут с ростом объёма данных;
+* раз в cleanup_interval_hours выполняет очистку SQLite-данных станка
+  старше cleanup_retention_days (по умолчанию 15 дней; sqlite_cleanup.py),
+  в том числе вручную из веб-интерфейса.
 
 Console-режим (python To_msql.py) работает параллельно без изменений,
 но рекомендуется запускать ровно один экземпляр синхронизации: либо
@@ -27,12 +30,13 @@ import time
 import mysql.connector
 from mysql.connector import Error as MySQLError
 
-from config_loader import get_int, get_local_ip, load_settings, read_or_create_settings
+from config_loader import get_bool, get_int, get_local_ip, load_settings, read_or_create_settings
 from sync_config import create_config_tables
 from To_msql import (create_mysql_tables_if_not_exist, get_machine_id_by_serial,
                      get_machine_ip_by_serial, load_file_state, log_sync,
                      run_migration, save_file_state)
 from mail_logger import get_mail_logger
+from sqlite_cleanup import cleanup_sqlite, cleanup_details
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +56,15 @@ class SyncWorker(threading.Thread):
         self.settings: dict = {}
         self._scan_in_progress = False
         self._next_scan_at = 0.0
+        # --- очистка SQLite (retention) ---
+        self.cleanup_enabled = get_bool(config, "cleanup_enabled", True)
+        self.cleanup_retention_days = max(1, get_int(config, "cleanup_retention_days", 15) or 15)
+        self.cleanup_interval_hours = max(1, get_int(config, "cleanup_interval_hours", 24) or 24)
+        self.cleanup_remove_empty_dirs = get_bool(config, "cleanup_remove_empty_dirs", True)
+        self.cleanup_vacuum = get_bool(config, "cleanup_vacuum", False)
+        self._cleanup_now = threading.Event()
+        self._last_cleanup_monotonic = 0.0
+        self.last_cleanup: dict = {}
         # --- статус для веб-интерфейса ---
         self.status_lock = threading.Lock()
         self.started_at = None
@@ -70,6 +83,14 @@ class SyncWorker(threading.Thread):
         if not self.is_alive():
             return False
         self._run_now.set()
+        return True
+
+    def trigger_cleanup(self) -> bool:
+        """Запросить немедленную очистку SQLite (кнопка в веб-UI)."""
+        if not self.is_alive():
+            return False
+        self._cleanup_now.set()
+        self._run_now.set()  # прерываем ожидание, чтобы воркер заметил
         return True
 
     def stop(self) -> None:
@@ -93,7 +114,24 @@ class SyncWorker(threading.Thread):
                 "total_measurements": self.total_measurements,
                 "total_runs": self.total_runs,
                 "next_run_in": self._next_run_in(),
+                "cleanup": self.cleanup_status(),
             }
+
+    def cleanup_status(self) -> dict:
+        """Состояние очистки SQLite для /api/status и страницы «Обзор»."""
+        with self.status_lock:
+            info = {
+                "enabled": self.cleanup_enabled,
+                "retention_days": self.cleanup_retention_days,
+                "interval_hours": self.cleanup_interval_hours,
+                "last": dict(self.last_cleanup),
+            }
+        if self.is_alive() and self.cleanup_enabled:
+            elapsed = time.monotonic() - self._last_cleanup_monotonic
+            info["next_in_sec"] = max(0, int(self.cleanup_interval_hours * 3600 - elapsed))
+        else:
+            info["next_in_sec"] = None
+        return info
 
     def _next_run_in(self):
         if not self.is_alive():
@@ -193,6 +231,15 @@ class SyncWorker(threading.Thread):
         except Exception as e:  # noqa: BLE001
             logger.error(f"Ошибка синхронизации конфигурации: {e}")
 
+        # очистка SQLite-данных старше cleanup_retention_days (по расписанию
+        # или по кнопке); работает по тому же кэшу file_state
+        try:
+            self._maybe_cleanup(file_state)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Ошибка очистки SQLite: {e}")
+        # очистка могла обновить сигнатуры файлов / удалить каталоги
+        save_file_state(self.state_file, file_state)
+
         total_added = sum(global_stats.values())
         duration = time.monotonic() - started
         finish_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -234,6 +281,58 @@ class SyncWorker(threading.Thread):
         mail = get_mail_logger()
         if mail is not None:
             mail.error("Ошибка цикла синхронизации", message)
+
+    # ---------------------------------------------------------------- очистка
+    def _maybe_cleanup(self, file_state: dict) -> None:
+        """Очистка SQLite по расписанию (cleanup_interval_hours) или по кнопке."""
+        if not self.cleanup_enabled:
+            return
+        manual = self._cleanup_now.is_set()
+        self._cleanup_now.clear()
+        elapsed = time.monotonic() - self._last_cleanup_monotonic
+        if not manual and elapsed < self.cleanup_interval_hours * 3600:
+            return
+        self._last_cleanup_monotonic = time.monotonic()  # отсчёт от попытки
+        self._run_cleanup(file_state)
+
+    def _run_cleanup(self, file_state: dict) -> None:
+        """Один проход очистки SQLite-данных старше retention_days."""
+        mail = get_mail_logger()
+        started = time.monotonic()
+        root_path = self.settings.get("RunFileDirectory", "")
+        try:
+            stats = cleanup_sqlite(
+                root_path, file_state,
+                retention_days=self.cleanup_retention_days,
+                remove_empty_dirs=self.cleanup_remove_empty_dirs,
+                vacuum=self.cleanup_vacuum,
+                sqlite_timeout=get_int(self.config, "sqlite_timeout", 3) or 3)
+        except Exception as e:  # noqa: BLE001
+            now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with self.status_lock:
+                self.last_cleanup = {"at": now_str, "error": str(e)}
+            logger.error(f"Ошибка очистки SQLite: {e}")
+            if mail is not None:
+                mail.error("Ошибка очистки SQLite", str(e))
+            return
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.status_lock:
+            self.last_cleanup = {
+                "at": now_str,
+                "duration_sec": round(time.monotonic() - started, 1),
+                "stats": {k: v for k, v in stats.items() if v},
+            }
+        from sqlite_cleanup import stats_summary
+        logger.info(f"Очистка SQLite завершена: {stats_summary(stats)}")
+        if mail is not None:
+            if stats.get("errors"):
+                mail.error("Очистка SQLite: ошибки", cleanup_details(stats))
+            elif stats.get("locked_files"):
+                mail.warning("Очистка SQLite: файлы заняты ПО станка",
+                             cleanup_details(stats))
+            if (stats.get("measurements_deleted") or stats.get("runs_deleted")
+                    or stats.get("dirs_removed")):
+                mail.info("Очистка SQLite выполнена", cleanup_details(stats))
 
     # -------------------------------------------------------------------- run
     def run(self) -> None:

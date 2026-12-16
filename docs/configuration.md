@@ -1,0 +1,116 @@
+# Конфигурация (settings.cfg)
+
+Все параметры читаются из `settings.cfg` рядом с `webapp.py`/`To_msql.py`.
+Файл создаётся автоматически при первом запуске; отсутствующие ключи
+добавляются со значениями по умолчанию (`config_loader.DEFAULT_CONFIG`).
+Формат — `ключ=значение`, строки с `#` игнорируются, кодировка UTF-8.
+
+## Подключение MySQL
+
+| Ключ | По умолчанию | Описание |
+|------|--------------|----------|
+| `host` | `MES1` | адрес сервера MySQL |
+| `user` | `xampp` | пользователь БД |
+| `password` | — | пароль БД |
+| `database` | `coordinator` | имя базы |
+| `charset` | `cp1251` | кодировка соединения |
+| `serial` / `SERIAL` | `004` | серийный номер установки (таблица `machines`) |
+
+## Синхронизация измерений
+
+| Ключ | По умолчанию | Описание |
+|------|--------------|----------|
+| `sqlite_timeout` | `3` | сек. ожидания блокировки SQLite (чтение — read-only; запись при очистке) |
+| `sync_state_file` | `sync_state.json` | кэш обработанных файлов (путь → [mtime, size, 'ok']) |
+| `data_path` | `E:\ТЧХ2200` | запасной каталог данных, если `RunFileDirectory` не задан в MySQL-настройках |
+
+Интервал цикла берётся из настроек станции в MySQL (параметр `Time`,
+сек; по умолчанию 60).
+
+## Веб-интерфейс и общая сеть
+
+| Ключ | По умолчанию | Описание |
+|------|--------------|----------|
+| `web_enabled` | `1` | зарезервировано (веб запускается `webapp.py`) |
+| `web_host` | `0.0.0.0` | адрес прослушивания; `0.0.0.0` — доступ из LAN |
+| `web_port` | `8000` | порт HTTP |
+
+## Почтовый лог (P_Mail_Server_console)
+
+| Ключ | По умолчанию | Описание |
+|------|--------------|----------|
+| `mail_enabled` | `1` | включить отправку писем |
+| `mail_host` | `127.0.0.1` | SMTP-сервер P_Mail_Server_console |
+| `mail_port` | `8025` | SMTP-порт |
+| `mail_user` | — | учётка для SMTP AUTH (пусто — без AUTH) |
+| `mail_password` | — | пароль SMTP AUTH |
+| `mail_domain` | `example.local` | домен ящиков: `app_log@<mail_domain>` и т.д. |
+| `mail_from` | `tch2200` | локальная часть отправителя: `tch2200@<mail_domain>` |
+| `mail_timeout` | `10` | таймаут SMTP, сек |
+
+Внутренние параметры очереди (`max_queue=500`, `dedup_seconds=60`,
+`max_per_minute=30`) заданы в `mail_logger.MailConfig`.
+
+## Авторизация (таблица пользователей MySQL)
+
+| Ключ | По умолчанию | Описание |
+|------|--------------|----------|
+| `auth_users_table` | `пользователи` | таблица пользователей (если нет — пробуется `users`) |
+| `auth_roles_table` | `users_roles_id` | справочник ролей (колонки ID/Name) |
+| `auth_admin_role` | `Администратор` | имя роли с полным доступом |
+| `auth_operator_role` | `Оператор ПСИ` | имя роли «только просмотр» |
+| `auth_session_hours` | `12` | срок жизни сессии, часов |
+| `auth_default_admin_password` | `admin` | пароль auto-созданного `admin` (**сменить!**) |
+| `auth_col_login` / `auth_col_password` / `auth_col_role` | авто | имена колонок (подбираются: login/логин/username…, password/пароль…, role/роль…) |
+
+## Очистка SQLite-данных (retention)
+
+| Ключ | По умолчанию | Описание |
+|------|--------------|----------|
+| `cleanup_enabled` | `1` | включить автоматическую очистку |
+| `cleanup_retention_days` | `15` | хранить данные не старше стольких дней |
+| `cleanup_interval_hours` | `24` | периодичность очистки, часов (первая — после первого успешного цикла) |
+| `cleanup_remove_empty_dirs` | `1` | удалять каталоги партий «N ГГГГ_ММ_ДД МСК» целиком, если все их данные старше порога и синхронизированы |
+| `cleanup_vacuum` | `0` | VACUUM после удаления (реально сжимает файлы). Включайте только при остановленном ПО станка — требует эксклюзивную блокировку |
+
+Безопасность очистки (что именно гарантированно не удаляется) описана в
+[data_retention.md](data_retention.md).
+
+## Пример рабочего settings.cfg
+
+```ini
+SERIAL=004
+host=MES1
+user=tch2200
+password=********
+database=coordinator
+charset=cp1251
+serial=004
+web_enabled=1
+web_host=0.0.0.0
+web_port=8000
+mail_enabled=1
+mail_host=192.168.1.5
+mail_port=8025
+mail_user=
+mail_password=
+mail_domain=plant.local
+mail_from=tch2200
+mail_timeout=10
+auth_users_table=пользователи
+auth_roles_table=users_roles_id
+auth_admin_role=Администратор
+auth_operator_role=Оператор ПСИ
+auth_session_hours=12
+auth_default_admin_password=admin
+sqlite_timeout=3
+sync_state_file=sync_state.json
+cleanup_enabled=1
+cleanup_retention_days=15
+cleanup_interval_hours=24
+cleanup_remove_empty_dirs=1
+cleanup_vacuum=0
+```
+
+> Не храните рабочий пароль БД в репозитории: `settings.cfg` в проекте —
+> пример для локальной станции. Смените учётные данные и не публикуйте их.
