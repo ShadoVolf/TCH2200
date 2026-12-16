@@ -1,16 +1,19 @@
 import os
 import re
 import glob
+import json
 import sqlite3
 import logging
 import time
 import datetime
+import urllib.parse
 import mysql.connector
 from mysql.connector import Error as MySQLError
 from tabulate import tabulate
 from collections import Counter
 from config_loader import read_or_create_settings, load_settings
 from sync_config import create_config_tables, sync_config_from_sqlite
+from mail_logger import MailLoggingHandler, init_mail_logger
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -18,8 +21,69 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 1000
 PROGRESS_BAR_LENGTH = 20
 
+# Таймаут ожидания блокировки SQLite при чтении файлов станка (сек).
+# Переопределяется из settings.cfg (sqlite_timeout) в main().
+SQLITE_TIMEOUT = 3.0
+
 # Исправленное регулярное выражение
 DIRNAME_PATTERN = re.compile(r'^(\d+)\s+(\d{4}_\d{2}_\d{2})\s+(.+)$')
+
+
+def set_sqlite_timeout(seconds) -> None:
+    """Устанавливает таймаут чтения SQLite из настроек."""
+    global SQLITE_TIMEOUT
+    try:
+        SQLITE_TIMEOUT = max(1.0, float(seconds))
+    except (TypeError, ValueError):
+        SQLITE_TIMEOUT = 3.0
+
+
+# ---------- Кэш обработанных файлов (устранение задержек записи) ----------
+# Каждый цикл перечитываются ТОЛЬКО новые/изменённые item.*.db: без кэша
+# время цикла росло вместе с объёмом данных, и новые измерения всё дольше
+# ждали записи (периодические задержки). INSERT IGNORE делает повторное
+# чтение безопасным, но медленным; кэш его просто не требует.
+
+def load_file_state(state_file):
+    """Загружает кэш обработанных файлов: путь -> [mtime, size, 'ok']."""
+    try:
+        with open(state_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError):
+        return {}
+
+
+def save_file_state(state_file, state) -> None:
+    """Сохраняет кэш обработанных файлов атомарно (tmp + os.replace)."""
+    tmp = state_file + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.replace(tmp, state_file)
+    except OSError as e:
+        logger.warning(f"Не удалось сохранить кэш файлов {state_file}: {e}")
+
+
+def file_signature(path):
+    """Сигнатура файла (mtime, size) для отслеживания изменений."""
+    st = os.stat(path)
+    return [round(st.st_mtime, 3), st.st_size]
+
+
+def open_sqlite_readonly(db_path):
+    """Открывает SQLite в режиме read-only с коротким таймаутом.
+
+    Режим read-only гарантирует, что синхронизация не берёт блокировки
+    записи и не тормозит ПО станка; если файл заблокирован станком,
+    ожидание ограничено SQLITE_TIMEOUT секундами, после чего файл
+    пропускается до следующего цикла (без ошибки всего скана).
+    """
+    path_uri = urllib.parse.quote(os.path.abspath(db_path).replace("\\", "/"))
+    uri = f"file:{path_uri}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=SQLITE_TIMEOUT)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def column_exists(cursor, table, column):
@@ -185,8 +249,6 @@ def create_mysql_tables_if_not_exist(mysql_conn):
 
         mysql_conn.commit()
         logger.info("Таблицы MySQL проверены/созданы.")
-        mysql_conn.commit()
-        logger.info("Таблицы MySQL проверены/созданы.")
     except MySQLError as e:
         logger.error(f"Ошибка при создании/изменении таблиц MySQL: {e}")
         raise
@@ -248,17 +310,23 @@ def get_or_create_msk_id(mysql_conn, msk_name, create_date, batch_id, msk_data, 
 
 
 def collect_item_runs_and_measurements(item_path, batch_uid, batch_id, msk_name, msk_id):
+    """Читает запуски и измерения из item-файла SQLite (read-only).
+
+    Возвращает (item_runs, measurements, ok). ok=False означает, что файл
+    не удалось прочитать полностью (обычно файл заблокирован ПО станка) —
+    он НЕ помечается обработанным и будет перечитан в следующем цикле,
+    поэтому данные не теряются и не «зависают» до перезапуска.
+    """
     item_runs = []
     measurements = []
+    conn = None
     try:
-        conn = sqlite3.connect(item_path)
-        conn.row_factory = sqlite3.Row
+        conn = open_sqlite_readonly(item_path)
         cursor = conn.cursor()
         cursor.execute("SELECT Serial FROM Item")
         item_row = cursor.fetchone()
         if not item_row:
-            conn.close()
-            return [], []
+            return item_runs, measurements, True
         serial = item_row['Serial']
         cursor.execute("SELECT * FROM ItemRun")
         run_rows = cursor.fetchall()
@@ -295,54 +363,22 @@ def collect_item_runs_and_measurements(item_path, batch_uid, batch_id, msk_name,
                     meas_dict['ReferenceFrequency'] = run_dict.get('ReferenceFrequency')
 
                     measurements.append(meas_dict)
-        conn.close()
+        return item_runs, measurements, True
+    except sqlite3.Error as e:
+        # заблокирован станком / повреждён — перечитаем в следующем цикле
+        logger.warning(f"Файл {item_path} не прочитан ({e}) — повтор в следующем цикле")
+        return item_runs, measurements, False
     except Exception as e:
         logger.error(f"Ошибка при обработке файла {item_path}: {e}")
-    return item_runs, measurements
-
-def collect_item_runs_and_measurements_1(item_path, batch_uid, batch_id, msk_name, msk_id):
-    item_runs = []
-    measurements = []
-    try:
-        conn = sqlite3.connect(item_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        cursor.execute("SELECT Serial FROM Item")
-        item_row = cursor.fetchone()
-        if not item_row:
+        return item_runs, measurements, False
+    finally:
+        if conn is not None:
             conn.close()
-            return [], []
-        serial = item_row['Serial']
-        cursor.execute("SELECT * FROM ItemRun")
-        run_rows = cursor.fetchall()
-        for run in run_rows:
-            if run['BatchUid'] == batch_uid:
-                run_dict = dict(run)
-                run_id = run_dict['Id']
-                run_dict['RunId'] = run_dict.pop('Id')
-                run_dict['msk_name'] = msk_name
-                run_dict['batch_id'] = batch_id
-                run_dict['msk_id'] = msk_id
-                item_runs.append(run_dict)
-                cursor.execute("SELECT * FROM Measurement WHERE RunId = ?", (run_id,))
-                meas_rows = cursor.fetchall()
-                for meas in meas_rows:
-                    meas_dict = dict(meas)
-                    if 'Id' in meas_dict:
-                        del meas_dict['Id']
-                    meas_dict['serial'] = serial
-                    meas_dict['msk_name'] = msk_name
-                    meas_dict['batch_id'] = batch_id
-                    meas_dict['msk_id'] = msk_id
-                    meas_dict['RunId'] = run_id
-                    measurements.append(meas_dict)
-        conn.close()
-    except Exception as e:
-        logger.error(f"Ошибка при обработке файла {item_path}: {e}")
-    return item_runs, measurements
 
 
 def insert_item_runs_batch(mysql_conn, item_runs, msk_stats):
+    """Вставляет запуски пакетно (без commit — коммит выполняет вызывающий
+    код один раз на каталог, что ускоряет цикл и снижает задержки)."""
     if not item_runs:
         return 0
     columns = ['RunId', 'msk_name', 'batch_id', 'msk_id', 'StartDate', 'StopDate', 'Duration',
@@ -354,7 +390,6 @@ def insert_item_runs_batch(mysql_conn, item_runs, msk_stats):
     values = [[run.get(col) for col in columns] for run in item_runs]
     cursor = mysql_conn.cursor()
     cursor.executemany(sql, values)
-    mysql_conn.commit()
     inserted = cursor.rowcount
     cursor.close()
     msk_name = item_runs[0]['msk_name']
@@ -365,6 +400,7 @@ def insert_item_runs_batch(mysql_conn, item_runs, msk_stats):
 
 
 def insert_measurements_batch(mysql_conn, measurements, msk_stats):
+    """Вставляет измерения пакетно (без commit — коммит один на каталог)."""
     if not measurements:
         return 0
     columns = list(measurements[0].keys())
@@ -374,7 +410,6 @@ def insert_measurements_batch(mysql_conn, measurements, msk_stats):
     cursor = mysql_conn.cursor()
     values = [tuple(m[col] for col in columns) for m in measurements]
     cursor.executemany(sql, values)
-    mysql_conn.commit()
     inserted = cursor.rowcount
     cursor.close()
     msk_name = measurements[0]['msk_name']
@@ -394,22 +429,22 @@ def file_exists(mysql_conn, name, program_id):
 
 
 def insert_file_record(mysql_conn, name, size, program_id, machine_type, chamber=None, archive=0):
+    """Добавляет запись в files (без commit — коммит один на каталог)."""
     cursor = mysql_conn.cursor()
     sql = """INSERT INTO files (Name, Size, ProgramID, Time, Complete, WriteBD, MD5, Machine_Type, Chamber, Archive)
              VALUES (%s, %s, %s, NOW(), 1, 1, '', %s, %s, %s)"""
     cursor.execute(sql, (name, size, program_id, machine_type, chamber, archive))
     file_id = cursor.lastrowid
-    mysql_conn.commit()
     cursor.close()
     return file_id
 
 
 def insert_saunders_record(mysql_conn, filename, size, machine, date, file_id, archive=0):
+    """Добавляет запись в saunders (без commit — коммит один на каталог)."""
     cursor = mysql_conn.cursor()
     sql = """INSERT INTO saunders (FileName, Size, Machine, Date, File_ID, Archive)
              VALUES (%s, %s, %s, %s, %s, %s)"""
     cursor.execute(sql, (filename, size, machine, date, file_id, archive))
-    mysql_conn.commit()
     cursor.close()
 
 
@@ -422,100 +457,166 @@ def get_machine_ip_by_serial(mysql_conn, serial):
 # -----------------------------------------------------------------
 
 
-def run_migration(mysql_conn, root_path, options_id, machine_id, machine_ip):
-    global_stats = {'msk_id_inserted': 0, 'files_inserted': 0, 'saunders_inserted': 0}
+def run_migration(mysql_conn, root_path, options_id, machine_id, machine_ip, file_state=None):
+    """Сканирует каталог данных и переносит измерения в MySQL.
+
+    file_state — кэш обработанных файлов (путь -> [mtime, size, 'ok']);
+    если задан, каждый цикл перечитываются только новые/изменённые
+    item.*.db, что устраняет рост задержек записи с ростом объёма данных.
+
+    Ошибка в одном каталоге не прерывает скан: каталог пропускается,
+    при обрыве MySQL выполняется переподключение и повтор каталога.
+    """
+    global_stats = {'msk_id_inserted': 0, 'files_inserted': 0, 'saunders_inserted': 0,
+                    'skipped_files': 0}
     msk_stats = {}
+
+    if not os.path.isdir(root_path):
+        logger.warning(f"Каталог с данными не найден: {root_path}")
+        return global_stats, msk_stats
 
     for item in os.listdir(root_path):
         dir_path = os.path.join(root_path, item)
         if not os.path.isdir(dir_path):
             continue
 
-        parsed = parse_dirname(item)
-        if not parsed:
-            continue
-
-        number, date_str, msk_name = parsed
-        batch_id = int(number)
-
-        batch_file = os.path.join(dir_path, f"batch.{number}.config.db")
-        if not os.path.isfile(batch_file):
-            continue
-
-        batch_info = get_batch_info(batch_file)
-        if not batch_info:
-            continue
-
-        batch_uid = batch_info['Uid']
-        spc_name = batch_info.get('FileName', '')
-        ref_f = batch_info.get('ReferenceFrequency')
-        power = batch_info.get('Power')
-        ref_cl = batch_info.get('ReferenceCL')
-        power_r = batch_info.get('Resistance')
-
-        item_count = count_item_files(dir_path)
-
-        msk_data = {
-            'msk_name': msk_name,
-            'create_date': date_str,
-            'count': item_count,
-            'spc_name': spc_name,
-            'ref_f': ref_f,
-            'power': power,
-            'power_r': power_r,
-            'ref_cl': ref_cl,
-            'batch_id': batch_id
-        }
-
-        msk_id = get_or_create_msk_id(mysql_conn, msk_name, date_str, batch_id, msk_data, global_stats)
-
-        all_item_runs = []
-        all_measurements = []
-        item_files = glob.glob(os.path.join(dir_path, "item.*.db"))
-
-        for item_file in item_files:
-            runs, meas = collect_item_runs_and_measurements(item_file, batch_uid, batch_id, msk_name, msk_id)
-            all_item_runs.extend(runs)
-            all_measurements.extend(meas)
-
-        # Подсчёт количества измерений на RunId
-        run_measurements_count = Counter(meas['RunId'] for meas in all_measurements)
-
-        unique_runs = {run['RunId']: run for run in all_item_runs}.values()
-        if unique_runs:
-            inserted_runs = insert_item_runs_batch(mysql_conn, list(unique_runs), msk_stats)
-            global_stats['item_run'] = global_stats.get('item_run', 0) + inserted_runs
-
-            # Создание записей в files и saunders для каждого уникального запуска
-            for run in unique_runs:
-                run_id = run['RunId']
-                size = run_measurements_count.get(run_id, 0)
-                if size == 0:
-                    continue  # нет измерений – пропускаем
-                # Формируем имя файла: МСК_номерЗапуска.db
-                name = f"{msk_name}_{run_id}.db"
-                existing_file_id = file_exists(mysql_conn, name, options_id)
-                if not existing_file_id:
-                    # Вставка в files
-                    file_id = insert_file_record(mysql_conn, name, size, options_id, machine_id)
-                    global_stats['files_inserted'] += 1
-                    # Вставка в saunders с текущей датой и временем
-                    current_date = datetime.datetime.now().strftime("%d.%m.%y %H:%M")
-                    insert_saunders_record(mysql_conn, name, size, machine_ip, current_date, file_id)
-                    global_stats['saunders_inserted'] += 1
-                    # Обновление статистики по МСК
-                    if msk_name not in msk_stats:
-                        msk_stats[msk_name] = {'item_run': 0, 'measurements': 0, 'files': 0, 'saunders': 0}
-                    msk_stats[msk_name]['files'] = msk_stats[msk_name].get('files', 0) + 1
-                    msk_stats[msk_name]['saunders'] = msk_stats[msk_name].get('saunders', 0) + 1
-
-        if all_measurements:
-            for i in range(0, len(all_measurements), BATCH_SIZE):
-                batch_meas = all_measurements[i:i+BATCH_SIZE]
-                inserted_meas = insert_measurements_batch(mysql_conn, batch_meas, msk_stats)
-                global_stats['measurements'] = global_stats.get('measurements', 0) + inserted_meas
+        try:
+            _process_msk_directory(mysql_conn, dir_path, item, options_id,
+                                   machine_id, machine_ip, global_stats,
+                                   msk_stats, file_state)
+        except MySQLError as e:
+            # обрыв соединения посреди каталога: переподключение и повтор
+            logger.warning(f"Ошибка MySQL в каталоге {item}: {e}; переподключение...")
+            try:
+                mysql_conn.rollback()
+                mysql_conn.reconnect()
+            except Exception:  # noqa: BLE001
+                logger.error("Не удалось переподключиться, цикл прерван")
+                raise
+            _process_msk_directory(mysql_conn, dir_path, item, options_id,
+                                   machine_id, machine_ip, global_stats,
+                                   msk_stats, file_state)
+        except Exception as e:  # noqa: BLE001
+            # прочие ошибки каталога не должны останавливать весь скан
+            logger.error(f"Ошибка обработки каталога {item}: {e}")
+            try:
+                mysql_conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
 
     return global_stats, msk_stats
+
+
+def _process_msk_directory(mysql_conn, dir_path, item, options_id, machine_id,
+                           machine_ip, global_stats, msk_stats, file_state):
+    """Обрабатывает один каталог МСК (один commit на каталог)."""
+    parsed = parse_dirname(item)
+    if not parsed:
+        return
+
+    number, date_str, msk_name = parsed
+    batch_id = int(number)
+
+    batch_file = os.path.join(dir_path, f"batch.{number}.config.db")
+    if not os.path.isfile(batch_file):
+        return
+
+    batch_info = get_batch_info(batch_file)
+    if not batch_info:
+        return
+
+    batch_uid = batch_info['Uid']
+    spc_name = batch_info.get('FileName', '')
+    ref_f = batch_info.get('ReferenceFrequency')
+    power = batch_info.get('Power')
+    ref_cl = batch_info.get('ReferenceCL')
+    power_r = batch_info.get('Resistance')
+
+    item_count = count_item_files(dir_path)
+
+    msk_data = {
+        'msk_name': msk_name,
+        'create_date': date_str,
+        'count': item_count,
+        'spc_name': spc_name,
+        'ref_f': ref_f,
+        'power': power,
+        'power_r': power_r,
+        'ref_cl': ref_cl,
+        'batch_id': batch_id
+    }
+
+    msk_id = get_or_create_msk_id(mysql_conn, msk_name, date_str, batch_id, msk_data, global_stats)
+
+    all_item_runs = []
+    all_measurements = []
+    item_files = sorted(glob.glob(os.path.join(dir_path, "item.*.db")))
+
+    for item_file in item_files:
+        # кэш: неизменённые файлы не перечитываем (устранение задержек)
+        key = None
+        sig = None
+        if file_state is not None:
+            try:
+                sig = file_signature(item_file)
+            except OSError:
+                continue
+            key = os.path.abspath(item_file)
+            prev = file_state.get(key)
+            if prev and prev[:2] == sig and prev[-1] == 'ok':
+                global_stats['skipped_files'] = global_stats.get('skipped_files', 0) + 1
+                continue
+        runs, meas, ok = collect_item_runs_and_measurements(
+            item_file, batch_uid, batch_id, msk_name, msk_id)
+        if not ok:
+            continue  # заблокирован/ошибка — перечитаем в следующем цикле
+        all_item_runs.extend(runs)
+        all_measurements.extend(meas)
+        if file_state is not None:
+            file_state[key] = list(sig) + ['ok']
+
+    if not all_item_runs and not all_measurements:
+        return
+
+    # Подсчёт количества измерений на RunId
+    run_measurements_count = Counter(meas['RunId'] for meas in all_measurements)
+
+    unique_runs = {run['RunId']: run for run in all_item_runs}.values()
+    if unique_runs:
+        inserted_runs = insert_item_runs_batch(mysql_conn, list(unique_runs), msk_stats)
+        global_stats['item_run'] = global_stats.get('item_run', 0) + inserted_runs
+
+        # Создание записей в files и saunders для каждого уникального запуска
+        for run in unique_runs:
+            run_id = run['RunId']
+            size = run_measurements_count.get(run_id, 0)
+            if size == 0:
+                continue  # нет измерений – пропускаем
+            # Формируем имя файла: МСК_номерЗапуска.db
+            name = f"{msk_name}_{run_id}.db"
+            existing_file_id = file_exists(mysql_conn, name, options_id)
+            if not existing_file_id:
+                # Вставка в files
+                file_id = insert_file_record(mysql_conn, name, size, options_id, machine_id)
+                global_stats['files_inserted'] += 1
+                # Вставка в saunders с текущей датой и временем
+                current_date = datetime.datetime.now().strftime("%d.%m.%y %H:%M")
+                insert_saunders_record(mysql_conn, name, size, machine_ip, current_date, file_id)
+                global_stats['saunders_inserted'] += 1
+                # Обновление статистики по МСК
+                if msk_name not in msk_stats:
+                    msk_stats[msk_name] = {'item_run': 0, 'measurements': 0, 'files': 0, 'saunders': 0}
+                msk_stats[msk_name]['files'] = msk_stats[msk_name].get('files', 0) + 1
+                msk_stats[msk_name]['saunders'] = msk_stats[msk_name].get('saunders', 0) + 1
+
+    if all_measurements:
+        for i in range(0, len(all_measurements), BATCH_SIZE):
+            batch_meas = all_measurements[i:i+BATCH_SIZE]
+            inserted_meas = insert_measurements_batch(mysql_conn, batch_meas, msk_stats)
+            global_stats['measurements'] = global_stats.get('measurements', 0) + inserted_meas
+
+    # один commit на каталог вместо commit на каждую запись
+    mysql_conn.commit()
 
 
 def log_sync(mysql_conn, options_id, m_type, message, ip):
@@ -564,7 +665,14 @@ def main():
     sql_config = {k: config[k] for k in ['host', 'user', 'password', 'database', 'charset']}
     serial = config['serial']
 
+    # таймаут чтения SQLite и кэш обработанных файлов
+    set_sqlite_timeout(config.get('sqlite_timeout', 3))
+    state_file = str(config.get('sync_state_file', 'sync_state.json')).strip() or 'sync_state.json'
 
+    # почтовый лог: app_log/app_warning/app_error + пересылка logger -> почта
+    mail = init_mail_logger(config)
+    if mail is not None:
+        logging.getLogger().addHandler(MailLoggingHandler(mail))
 
     try:
         mysql_conn = mysql.connector.connect(**sql_config)
@@ -617,6 +725,12 @@ def main():
     # Создание таблиц конфигурации
     create_config_tables(mysql_conn, serial)
     print("🚀 Старт сканирования")
+    if mail is not None:
+        mail.info("Запуск синхронизации",
+                  f"Серийный номер: {serial}\n"
+                  f"Каталог данных: {root_path}\n"
+                  f"Интервал проверки: {sleep_time} сек.\n"
+                  f"IP: {ip}")
 
     try:
         while True:
@@ -624,14 +738,21 @@ def main():
                 if not mysql_conn.is_connected():
                     logger.warning("Соединение с MySQL потеряно. Переподключение...")
                     mysql_conn.reconnect()
-                #global_stats, msk_stats = run_migration(mysql_conn, root_path, options_id, m_type, machine_ip)
-                global_stats, msk_stats = run_migration(mysql_conn, root_path, options_id, machine_id, machine_ip)
+                file_state = load_file_state(state_file)
+                # ВНИМАНИЕ: 4-й аргумент — machine_id (раньше при переподключении
+                # ошибочно передавался m_type — исправлено)
+                global_stats, msk_stats = run_migration(mysql_conn, root_path, options_id, machine_id, machine_ip,
+                                                        file_state=file_state)
+                save_file_state(state_file, file_state)
             except MySQLError as e:
                 logger.error(f"Ошибка MySQL: {e}. Попытка переподключения...")
                 try:
                     mysql_conn.reconnect()
-                    global_stats, msk_stats = run_migration(mysql_conn, root_path, options_id, m_type, machine_ip)
-                except:
+                    file_state = load_file_state(state_file)
+                    global_stats, msk_stats = run_migration(mysql_conn, root_path, options_id, machine_id, machine_ip,
+                                                            file_state=file_state)
+                    save_file_state(state_file, file_state)
+                except Exception:
                     logger.error("Не удалось переподключиться.")
                     global_stats, msk_stats = {}, {}
             except Exception as e:
@@ -643,7 +764,7 @@ def main():
             except Exception as e:
                 logger.error(f"Ошибка синхронизации конфигурации: {e}")
 
-            total_added = sum(global_stats.values())
+            total_added = sum(v for k, v in global_stats.items() if k != 'skipped_files')
 
             if total_added > 0:
                 # Подготовка данных для таблицы
@@ -651,9 +772,10 @@ def main():
                 for msk, data in msk_stats.items():
                     table_data.append([msk, data.get('measurements', 0), data.get('item_run', 0)])
                 table_data.sort(key=lambda x: x[0])
-                print("\n" + tabulate(table_data,
+                table_text = tabulate(table_data,
                                       headers=["МСК", "Измерений", "Резонаторов (шт)"],
-                                      tablefmt="grid"))
+                                      tablefmt="grid")
+                print("\n" + table_text)
                 # Общее сообщение (включая files и saunders)
                 msg_parts = []
                 if global_stats.get('msk_id_inserted'):
@@ -669,6 +791,9 @@ def main():
                 result_msg = "Добавлено: " + ", ".join(msg_parts)
                 print(result_msg)
                 log_sync(mysql_conn, options_id, m_type, result_msg, ip)
+                # уведомление о новых данных -> app_log
+                if mail is not None:
+                    mail.notify_new_data(result_msg, table_text)
                 print()
 
             completed = progress_bar(sleep_time, f"Ожидание {sleep_time}с до следующей проверки")
@@ -682,7 +807,11 @@ def main():
 
     except KeyboardInterrupt:
         print("\n🛑 Скрипт остановлен пользователем.")
+        if mail is not None:
+            mail.info("Остановка синхронизации", "Консольная синхронизация остановлена пользователем.")
     finally:
+        if mail is not None:
+            mail.stop()
         if mysql_conn.is_connected():
             mysql_conn.close()
             logger.info("Соединение с MySQL закрыто.")

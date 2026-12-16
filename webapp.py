@@ -1,0 +1,519 @@
+"""Веб-интерфейс TCH2200 на FastAPI.
+
+Возможности:
+* вход по таблице пользователей MySQL с ролями «Администратор» и
+  «Оператор ПСИ» (по образцу RoketBot, модуль auth.py);
+* страницы: Обзор (состояние синхронизации, статистика), Измерения
+  (фильтры + экспорт CSV), Запуски (ItemRun), Журнал (sync_log);
+* роли: Администратор — полный доступ и кнопка «Синхронизировать сейчас»,
+  Оператор ПСИ — просмотр;
+* работа в общей сети: сервер слушает web_host (по умолчанию 0.0.0.0),
+  в консоль выводятся адреса LAN;
+* фоновая синхронизация измерений в том же процессе (sync_service.py) —
+  можно запустить веб-интерфейс как единственную службу станции:
+      python webapp.py
+  Консольный режим python To_msql.py остаётся как раньше.
+
+Запуск:  pip install -r requirements.txt && python webapp.py
+"""
+from __future__ import annotations
+
+import csv
+import io
+import logging
+import os
+from contextlib import contextmanager
+
+import mysql.connector
+from mysql.connector import Error as MySQLError
+from fastapi import FastAPI, Form, HTTPException, Query, Request
+from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse,
+                               RedirectResponse, StreamingResponse)
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+import auth
+from config_loader import get_bool, get_int, get_local_ip, read_or_create_settings
+from mail_logger import MailLoggingHandler, get_mail_logger, init_mail_logger
+from sync_config import create_config_tables
+from sync_service import SyncWorker, build_worker
+from To_msql import create_mysql_tables_if_not_exist
+
+logger = logging.getLogger(__name__)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TEMPLATES = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
+
+APP_CONFIG: dict = {}
+_worker: SyncWorker | None = None
+
+# Колонки таблиц измерений/запусков в веб-интерфейсе
+MEAS_COLUMNS = [
+    ("serial", "Серийный"), ("msk_name", "МСК"), ("batch_id", "Партия"),
+    ("RunId", "Запуск"), ("TimeStamp", "Время"), ("Temperature", "Темп."),
+    ("Status", "Статус"), ("FR", "FR"), ("FR_STATUS", "FR ст."),
+    ("FL", "FL"), ("FL_STATUS", "FL ст."), ("RR", "RR"), ("RL", "RL"),
+    ("Q", "Q"), ("L", "L"), ("C0", "C0"), ("PWR", "PWR"), ("Mode", "Режим"),
+]
+RUN_COLUMNS = [
+    ("msk_name", "МСК"), ("batch_id", "Партия"), ("RunId", "Запуск"),
+    ("StartDate", "Начало"), ("StopDate", "Конец"), ("Duration", "Длит., с"),
+    ("State", "Состояние"), ("Tolerance", "Допуск"), ("Power", "Power"),
+    ("Resistance", "R"), ("Mode", "Режим"),
+]
+
+PUBLIC_PATHS = ("/login", "/static", "/api/health")
+
+
+@contextmanager
+def db_conn():
+    """Отдельное подключение MySQL на запрос (настройки из settings.cfg)."""
+    cfg = APP_CONFIG
+    conn = mysql.connector.connect(
+        host=cfg.get("host"), user=cfg.get("user"), password=cfg.get("password"),
+        database=cfg.get("database"), charset=cfg.get("charset", "cp1251"))
+    try:
+        yield conn
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _rows(cursor) -> list[dict]:
+    columns = [c[0] for c in cursor.description or []]
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def query(sql: str, params: tuple = (), conn=None) -> list[dict]:
+    """SELECT с автосозданием соединения; возвращает список словарей."""
+    if conn is not None:
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        result = _rows(cur)
+        cur.close()
+        return result
+    with db_conn() as conn:
+        return query(sql, params, conn=conn)
+
+
+# --------------------------------------------------------------------- app
+def create_app(config: dict) -> FastAPI:
+    global APP_CONFIG
+    APP_CONFIG = config
+    app = FastAPI(title="TCH2200", docs_url=None, redoc_url=None, openapi_url=None)
+    app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
+
+    @app.middleware("http")
+    async def auth_middleware(request: Request, call_next):
+        path = request.url.path
+        public = any(path == p or path.startswith(p + "/") for p in PUBLIC_PATHS)
+        if not public:
+            session = auth.get_session(request.cookies.get(auth.SESSION_COOKIE))
+            request.state.session = session
+            if session is None:
+                if path.startswith("/api/"):
+                    return JSONResponse({"error": "Не авторизован"}, status_code=401)
+                return RedirectResponse(f"/login?next={path}", status_code=302)
+        return await call_next(request)
+
+    def base_ctx(request: Request, **extra) -> dict:
+        session = getattr(request.state, "session", None) or {}
+        ctx = {
+            "request": request,
+            "username": session.get("username"),
+            "role": session.get("role"),
+            "is_admin": bool(session.get("is_admin")),
+            "page": "",
+            "error": None,
+        }
+        ctx.update(extra)
+        return ctx
+
+    def require_admin(request: Request) -> dict:
+        session = getattr(request.state, "session", None)
+        if not session or not session.get("is_admin"):
+            raise HTTPException(status_code=403, detail="Доступно только Администратору")
+        return session
+
+    # ------------------------------------------------------------- вход/выход
+    @app.get("/login", response_class=HTMLResponse)
+    async def login_page(request: Request, next: str = "/", error: str | None = None):
+        if auth.get_session(request.cookies.get(auth.SESSION_COOKIE)):
+            return RedirectResponse("/", status_code=302)
+        return TEMPLATES.TemplateResponse(request, "login.html",
+                                          {"request": request, "next": next,
+                                           "error": error})
+
+    @app.post("/login")
+    async def login(request: Request, username: str = Form(default=""),
+                    password: str = Form(default=""), next: str = Form(default="/")):
+        ip = request.client.host if request.client else "unknown"
+        if not auth.login_allowed(ip):
+            return RedirectResponse("/login?error=Слишком+много+попыток+входа+—+подождите+минуту",
+                                    status_code=302)
+        result = auth.authenticate(APP_CONFIG, username, password)
+        mail = get_mail_logger()
+        if not result.get("ok"):
+            logger.warning(f"Неудачная попытка входа ({ip}): {result.get('error')}")
+            if mail is not None:
+                mail.warning("Неудачная попытка входа",
+                             f"IP: {ip}\nЛогин: {username[:64]}\nПричина: {result.get('error')}")
+            from urllib.parse import quote
+            return RedirectResponse(f"/login?error={quote(result.get('error', 'Ошибка входа'))}",
+                                    status_code=302)
+        token = auth.create_session(APP_CONFIG, result["username"],
+                                    result["role"], result["is_admin"])
+        logger.info(f"Вход: {result['username']} (роль: {result['role']}, IP: {ip})")
+        if mail is not None:
+            mail.info("Вход в веб-интерфейс",
+                      f"Пользователь: {result['username']}\nРоль: {result['role']}\nIP: {ip}")
+        safe_next = next if next.startswith("/") and not next.startswith("//") else "/"
+        response = RedirectResponse(safe_next, status_code=302)
+        response.set_cookie(auth.SESSION_COOKIE, token,
+                            max_age=auth.session_ttl_seconds(APP_CONFIG),
+                            httponly=True, samesite="lax", path="/")
+        return response
+
+    @app.get("/logout")
+    async def logout(request: Request):
+        auth.drop_session(request.cookies.get(auth.SESSION_COOKIE))
+        response = RedirectResponse("/login", status_code=302)
+        response.delete_cookie(auth.SESSION_COOKIE, path="/")
+        return response
+
+    @app.get("/api/health")
+    async def health():
+        return {"ok": True, "service": "TCH2200 web"}
+
+    # ---------------------------------------------------------------- обзор
+    @app.get("/", response_class=HTMLResponse)
+    async def dashboard(request: Request):
+        ctx = base_ctx(request, page="dashboard")
+        worker = get_worker()
+        mail = get_mail_logger()
+        try:
+            with db_conn() as conn:
+                counts = {}
+                for key, table in (("msk", "tch2200_msk_id"),
+                                   ("measurements", "tch2200_measurement_data"),
+                                   ("runs", "tch2200_item_run")):
+                    cur = conn.cursor()
+                    cur.execute(f"SELECT COUNT(*) FROM {table}")
+                    counts[key] = (cur.fetchone() or [0])[0]
+                    cur.close()
+                ctx["counts"] = counts
+                ctx["recent_msk"] = query(
+                    "SELECT ID, MSK_NAME, Create_Date, Count, SPC_NAME, REF_F, POWER "
+                    "FROM tch2200_msk_id ORDER BY ID DESC LIMIT 12", conn=conn)
+                cur = conn.cursor()
+                cur.execute("SELECT ID, Type, Program_ID, Message, Date, IP "
+                            "FROM sync_log ORDER BY ID DESC LIMIT 12")
+                ctx["recent_log"] = _rows(cur)
+                cur.close()
+            ctx["db_ok"] = True
+        except MySQLError as e:
+            ctx["db_ok"] = False
+            ctx["error"] = f"Нет соединения с MySQL: {e}"
+        ctx["worker"] = worker.status() if worker else {"alive": False}
+        ctx["mail"] = mail.stats() if mail else {"enabled": False}
+        return TEMPLATES.TemplateResponse(request, "dashboard.html", ctx)
+
+    @app.get("/api/status")
+    async def api_status():
+        worker = get_worker()
+        mail = get_mail_logger()
+        return {"worker": worker.status() if worker else {"alive": False},
+                "mail": mail.stats() if mail else {"enabled": False},
+                "sessions": auth.active_sessions()}
+
+    @app.get("/msk/{msk_id}", response_class=HTMLResponse)
+    async def msk_detail(request: Request, msk_id: int):
+        ctx = base_ctx(request, page="dashboard")
+        try:
+            rows = query("SELECT * FROM tch2200_msk_id WHERE ID = %s", (msk_id,))
+            if not rows:
+                raise HTTPException(status_code=404, detail="МСК не найден")
+            ctx["msk"] = rows[0]
+            with db_conn() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT r.RunId, r.StartDate, r.StopDate, r.Duration, r.State, "
+                    "r.Tolerance, r.Power, r.Mode, "
+                    "(SELECT COUNT(*) FROM tch2200_measurement_data m "
+                    " WHERE m.msk_name = r.msk_name AND m.batch_id = r.batch_id "
+                    "   AND m.RunId = r.RunId) AS measurements "
+                    "FROM tch2200_item_run r "
+                    "WHERE r.msk_name = %s AND r.batch_id = %s "
+                    "ORDER BY r.RunId",
+                    (rows[0]["MSK_NAME"], rows[0]["Batch_ID"]))
+                ctx["runs"] = _rows(cur)
+                cur.close()
+        except HTTPException:
+            raise
+        except MySQLError as e:
+            ctx["error"] = f"Ошибка БД: {e}"
+            ctx["msk"] = None
+            ctx["runs"] = []
+        return TEMPLATES.TemplateResponse(request, "msk_detail.html", ctx)
+
+    # ------------------------------------------------------------- измерения
+    def measurement_filters(msk: str | None, batch: int | None, run: int | None,
+                            date_from: str | None, date_to: str | None):
+        where = ["1=1"]
+        params: list = []
+        if msk:
+            where.append("msk_name = %s")
+            params.append(msk)
+        if batch is not None:
+            where.append("batch_id = %s")
+            params.append(batch)
+        if run is not None:
+            where.append("RunId = %s")
+            params.append(run)
+        if date_from:
+            where.append("TimeStamp >= %s")
+            params.append(date_from)
+        if date_to:
+            where.append("TimeStamp <= %s")
+            params.append(date_to + " 23:59:59" if len(date_to) == 10 else date_to)
+        return " AND ".join(where), tuple(params)
+
+    @app.get("/measurements", response_class=HTMLResponse)
+    async def measurements(request: Request,
+                           msk: str = "", batch: int | None = None,
+                           run: int | None = None, date_from: str = "",
+                           date_to: str = "", page: int = 1, per_page: int = 50):
+        ctx = base_ctx(request, page="measurements")
+        page = max(1, page)
+        per_page = min(max(10, per_page), 200)
+        where, params = measurement_filters(msk or None, batch, run, date_from or None, date_to or None)
+        try:
+            with db_conn() as conn:
+                cur = conn.cursor()
+                cur.execute(f"SELECT COUNT(*) FROM tch2200_measurement_data WHERE {where}", params)
+                total = (cur.fetchone() or [0])[0]
+                cur.close()
+                cur = conn.cursor()
+                cur.execute(
+                    f"SELECT * FROM tch2200_measurement_data WHERE {where} "
+                    f"ORDER BY msk_name, batch_id, RunId, TimeStamp DESC "
+                    f"LIMIT %s OFFSET %s",
+                    params + (per_page, (page - 1) * per_page))
+                ctx["rows"] = _rows(cur)
+                cur.close()
+                cur = conn.cursor()
+                cur.execute("SELECT DISTINCT msk_name FROM tch2200_msk_id ORDER BY msk_name")
+                ctx["msk_names"] = [r["msk_name"] for r in _rows(cur)]
+                cur.close()
+            ctx["db_ok"] = True
+        except MySQLError as e:
+            ctx["db_ok"] = False
+            ctx["error"] = f"Ошибка БД: {e}"
+            ctx["rows"] = []
+            ctx["msk_names"] = []
+            total = 0
+        ctx.update({"columns": MEAS_COLUMNS, "total": total, "page": page,
+                    "per_page": per_page, "pages": max(1, (total + per_page - 1) // per_page),
+                    "f_msk": msk, "f_batch": batch, "f_run": run,
+                    "f_date_from": date_from, "f_date_to": date_to})
+        return TEMPLATES.TemplateResponse(request, "measurements.html", ctx)
+
+    @app.get("/measurements/export.csv")
+    async def measurements_export(msk: str = "", batch: int | None = None,
+                                  run: int | None = None, date_from: str = "",
+                                  date_to: str = ""):
+        where, params = measurement_filters(msk or None, batch, run,
+                                            date_from or None, date_to or None)
+        try:
+            rows = query(
+                f"SELECT * FROM tch2200_measurement_data WHERE {where} "
+                f"ORDER BY msk_name, batch_id, RunId, TimeStamp LIMIT 200000", params)
+        except MySQLError as e:
+            return PlainTextResponse(f"Ошибка БД: {e}", status_code=503)
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter=";")
+        header_ru = {"serial": "Серийный", "msk_name": "МСК", "batch_id": "Партия",
+                     "RunId": "Запуск", "TimeStamp": "Время", "Temperature": "Темп.",
+                     "TemperatureSetPoint": "Уст. темп.", "Status": "Статус",
+                     "FR": "FR", "FR_STATUS": "FR ст.", "FL": "FL", "FL_STATUS": "FL ст.",
+                     "RR": "RR", "RR_STATUS": "RR ст.", "RL": "RL", "RL_STATUS": "RL ст.",
+                     "Q": "Q", "L": "L", "C0": "C0", "C1": "C1", "PWR": "PWR",
+                     "Mode": "Режим", "PL": "PL", "Tolerance": "Допуск",
+                     "FRFIT": "FRFIT", "FLFIT": "FLFIT", "C0C1": "C0C1",
+                     "Position": "Позиция", "ThermalProfileName": "Профиль"}
+        keys = list(rows[0].keys()) if rows else [c[0] for c in MEAS_COLUMNS]
+        writer.writerow([header_ru.get(k, k) for k in keys])
+        for r in rows:
+            writer.writerow([r.get(k) for k in keys])
+        out = io.BytesIO(buf.getvalue().encode("utf-8-sig"))
+        return StreamingResponse(out, media_type="text/csv",
+                                 headers={"Content-Disposition":
+                                          "attachment; filename=tch2200_measurements.csv"})
+
+    # ---------------------------------------------------------------- запуски
+    @app.get("/runs", response_class=HTMLResponse)
+    async def runs(request: Request, msk: str = "", batch: int | None = None,
+                   run: int | None = None, page: int = 1, per_page: int = 50):
+        ctx = base_ctx(request, page="runs")
+        page = max(1, page)
+        per_page = min(max(10, per_page), 200)
+        where = ["1=1"]
+        params: list = []
+        if msk:
+            where.append("msk_name = %s")
+            params.append(msk)
+        if batch is not None:
+            where.append("batch_id = %s")
+            params.append(batch)
+        if run is not None:
+            where.append("RunId = %s")
+            params.append(run)
+        where_sql = " AND ".join(where)
+        try:
+            with db_conn() as conn:
+                cur = conn.cursor()
+                cur.execute(f"SELECT COUNT(*) FROM tch2200_item_run WHERE {where_sql}", tuple(params))
+                total = (cur.fetchone() or [0])[0]
+                cur.close()
+                cur = conn.cursor()
+                cur.execute(
+                    f"SELECT * FROM tch2200_item_run WHERE {where_sql} "
+                    f"ORDER BY msk_name, batch_id, RunId DESC LIMIT %s OFFSET %s",
+                    tuple(params) + (per_page, (page - 1) * per_page))
+                ctx["rows"] = _rows(cur)
+                cur.close()
+                cur = conn.cursor()
+                cur.execute("SELECT DISTINCT msk_name FROM tch2200_msk_id ORDER BY msk_name")
+                ctx["msk_names"] = [r["msk_name"] for r in _rows(cur)]
+                cur.close()
+            ctx["db_ok"] = True
+        except MySQLError as e:
+            ctx["db_ok"] = False
+            ctx["error"] = f"Ошибка БД: {e}"
+            ctx["rows"] = []
+            ctx["msk_names"] = []
+            total = 0
+        ctx.update({"columns": RUN_COLUMNS, "total": total, "page": page,
+                    "per_page": per_page, "pages": max(1, (total + per_page - 1) // per_page),
+                    "f_msk": msk, "f_batch": batch, "f_run": run})
+        return TEMPLATES.TemplateResponse(request, "runs.html", ctx)
+
+    # ---------------------------------------------------------------- журнал
+    @app.get("/log", response_class=HTMLResponse)
+    async def sync_log_page(request: Request, page: int = 1):
+        ctx = base_ctx(request, page="log")
+        page = max(1, page)
+        per_page = 100
+        try:
+            with db_conn() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT COUNT(*) FROM sync_log")
+                total = (cur.fetchone() or [0])[0]
+                cur.close()
+                cur = conn.cursor()
+                cur.execute("SELECT ID, Type, Program_ID, Message, Date, IP "
+                            "FROM sync_log ORDER BY ID DESC LIMIT %s OFFSET %s",
+                            (per_page, (page - 1) * per_page))
+                ctx["rows"] = _rows(cur)
+                cur.close()
+            ctx["db_ok"] = True
+        except MySQLError as e:
+            ctx["db_ok"] = False
+            ctx["error"] = f"Ошибка БД: {e}"
+            ctx["rows"] = []
+            total = 0
+        ctx.update({"total": total, "page": page, "per_page": per_page,
+                    "pages": max(1, (total + per_page - 1) // per_page)})
+        return TEMPLATES.TemplateResponse(request, "log.html", ctx)
+
+    # -------------------------------------------------- управление (админ)
+    @app.post("/sync/now")
+    async def sync_now(request: Request):
+        require_admin(request)
+        worker = get_worker()
+        if worker is None or not worker.trigger_now():
+            raise HTTPException(status_code=409,
+                                detail="Фоновая синхронизация не запущена "
+                                       "(запустите webapp.py без --no-sync)")
+        logger.info("Запуск синхронизации вручную из веб-интерфейса")
+        return RedirectResponse("/", status_code=302)
+
+    return app
+
+
+def get_worker() -> SyncWorker | None:
+    return _worker
+
+
+def main() -> None:
+    global _worker
+    import argparse
+
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description="TCH2200: веб-интерфейс + синхронизация")
+    parser.add_argument("--no-sync", action="store_true",
+                        help="не запускать фоновую синхронизацию (только веб-интерфейс)")
+    parser.add_argument("--settings", default="settings.cfg", help="файл настроек")
+    args = parser.parse_args()
+
+    config = read_or_create_settings(args.settings)
+
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s")
+    mail = init_mail_logger(config, context=f"web {get_local_ip()}")
+    if mail is not None:
+        logging.getLogger().addHandler(MailLoggingHandler(mail))
+
+    # таблицы данных и таблицы пользователей (роли Администратор / Оператор ПСИ)
+    try:
+        import mysql.connector as _mc
+        conn = _mc.connect(host=config["host"], user=config["user"],
+                           password=config["password"], database=config["database"],
+                           charset=config.get("charset", "cp1251"))
+        create_mysql_tables_if_not_exist(conn)
+        create_config_tables(conn, config["serial"])
+        report = auth.ensure_auth_tables(config)
+        conn.close()
+        if report.get("admin_created"):
+            print("⚠ Создан пользователь admin со стандартным паролем — смените его!")
+    except MySQLError as e:
+        logger.error(f"База данных недоступна при старте: {e} "
+                     "(веб-интерфейс запустится, но данные не отобразятся)")
+        if mail is not None:
+            mail.error("База данных недоступна при старте веб-интерфейса", str(e))
+
+    if not args.no_sync:
+        worker = build_worker(args.settings)
+        _worker = worker
+        worker.start()
+        logger.info("Фоновая синхронизация запущена (интервал %s с)", worker.poll_seconds)
+
+    host = str(config.get("web_host", "0.0.0.0")).strip() or "0.0.0.0"
+    port = get_int(config, "web_port", 8000) or 8000
+    lan_ip = get_local_ip()
+    print("=" * 60)
+    print("TCH2200 веб-интерфейс (FastAPI)")
+    print(f"  Локально:   http://127.0.0.1:{port}/")
+    print(f"  В сети LAN: http://{lan_ip}:{port}/")
+    print("=" * 60)
+    if mail is not None:
+        mail.info("Запуск веб-интерфейса",
+                  f"Адрес: http://{lan_ip}:{port}/\n"
+                  f"Синхронизация: {'отключена (--no-sync)' if args.no_sync else 'запущена'}")
+
+    app = create_app(config)
+    try:
+        uvicorn.run(app, host=host, port=port, log_level="warning")
+    finally:
+        if _worker is not None:
+            _worker.stop()
+        if mail is not None:
+            mail.info("Остановка веб-интерфейса", f"http://{lan_ip}:{port}/ остановлен")
+            mail.stop()
+
+
+if __name__ == "__main__":
+    main()

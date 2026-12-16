@@ -1,0 +1,128 @@
+/* TCH2200 web interface — чистый локальный CSS без внешних зависимостей */
+:root {
+  --bg: #f2f5f9;
+  --panel: #ffffff;
+  --border: #dfe5ee;
+  --text: #1c2733;
+  --muted: #64748b;
+  --accent: #1565c0;
+  --accent-dark: #0d47a1;
+  --danger: #c62828;
+  --ok: #2e7d32;
+  --admin: #7b1fa2;
+  --radius: 10px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.45;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* ---------- верхняя панель ---------- */
+.topbar {
+  display: flex; align-items: center; gap: 24px;
+  background: #102a43; color: #fff;
+  padding: 10px 24px;
+}
+.brand { font-size: 20px; font-weight: 700; letter-spacing: .5px; display: flex; align-items: baseline; gap: 10px; }
+.brand-sub { font-size: 12px; font-weight: 400; color: #9fb3c8; }
+.nav { display: flex; gap: 6px; flex: 1; }
+.nav a {
+  color: #d9e2ec; padding: 6px 14px; border-radius: 8px; font-weight: 500;
+}
+.nav a:hover { background: rgba(255,255,255,.08); text-decoration: none; }
+.nav a.active { background: rgba(255,255,255,.16); color: #fff; }
+.userbox { display: flex; align-items: center; gap: 10px; color: #d9e2ec; }
+.username { font-weight: 600; color: #fff; }
+
+/* ---------- основной блок ---------- */
+main { max-width: 1400px; margin: 0 auto; padding: 24px; }
+main.login-wrap { display: flex; justify-content: center; padding-top: 8vh; }
+.page-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; gap: 12px; flex-wrap: wrap; }
+.page-head h1 { font-size: 22px; margin: 0; }
+.muted { color: var(--muted); font-size: 15px; font-weight: 400; }
+.head-actions { display: flex; gap: 8px; align-items: center; }
+.inline-form { display: inline; }
+
+/* ---------- карточки ---------- */
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; margin-bottom: 18px; }
+.card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 18px; text-align: center;
+}
+.card-value { font-size: 26px; font-weight: 700; color: var(--accent-dark); }
+.card-sync .card-value { font-size: 20px; color: var(--ok); }
+.card-label { color: var(--muted); font-size: 12px; margin-top: 4px; text-transform: uppercase; letter-spacing: .4px; }
+
+/* ---------- панели и таблицы ---------- */
+.panel {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 18px; margin-bottom: 18px; overflow-x: auto;
+}
+.panel-head { font-weight: 700; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+.panel-link { font-size: 12px; font-weight: 400; }
+.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+@media (max-width: 1000px) { .two-col { grid-template-columns: 1fr; } }
+.table { width: 100%; border-collapse: collapse; }
+.table th, .table td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.table th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .4px; white-space: nowrap; }
+.table tbody tr:hover { background: #f6f9fc; }
+.table-compact td, .table-compact th { padding: 5px 8px; font-size: 13px; }
+td.empty { text-align: center; color: var(--muted); padding: 24px 0; }
+.nowrap { white-space: nowrap; }
+.kv { width: 100%; border-collapse: collapse; }
+.kv td { padding: 6px 10px; border-bottom: 1px solid var(--border); }
+.kv td:first-child { color: var(--muted); width: 260px; }
+.text-error { color: var(--danger); font-weight: 600; }
+
+/* ---------- формы ---------- */
+.filters {
+  display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 12px 14px; margin-bottom: 16px;
+}
+.filters select, .filters input, .filters button { font: inherit; }
+.filters select, .filters input {
+  border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; background: #fff; min-width: 90px;
+}
+label { display: block; margin: 12px 0 4px; font-weight: 600; font-size: 13px; }
+.login-card input {
+  width: 100%; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font: inherit;
+}
+
+/* ---------- кнопки ---------- */
+.btn {
+  display: inline-block; border: none; border-radius: 8px; padding: 8px 16px;
+  font: inherit; font-weight: 600; cursor: pointer; text-align: center;
+}
+.btn:hover { text-decoration: none; filter: brightness(1.05); }
+.btn-primary { background: var(--accent); color: #fff; }
+.btn-ghost { background: transparent; color: var(--accent); border: 1px solid var(--border); }
+.btn-small { padding: 5px 12px; font-size: 12px; }
+.btn-block { width: 100%; margin-top: 16px; }
+
+/* ---------- бейджи, алерты ---------- */
+.badge { padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: .3px; }
+.badge-admin { background: var(--admin); color: #fff; }
+.badge-operator { background: #00695c; color: #fff; }
+.alert { border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; }
+.alert-error { background: #fdecea; color: var(--danger); border: 1px solid #f5c6c0; }
+
+/* ---------- вход ---------- */
+.login-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+  padding: 34px 36px; width: 360px; box-shadow: 0 10px 30px rgba(16,42,67,.12);
+}
+.login-logo { font-size: 28px; font-weight: 800; color: var(--accent-dark); letter-spacing: 1px; }
+.login-sub { color: var(--muted); margin: 4px 0 18px; }
+.login-note { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: center; }
+
+/* ---------- пагинация ---------- */
+.pager { display: flex; align-items: center; gap: 12px; margin: 4px 0 24px; }
+.pager-info { color: var(--muted); font-size: 13px; }

@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}TCH2200{% endblock %} — TCH2200</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+{% if username %}
+<header class="topbar">
+  <div class="brand">TCH2200<span class="brand-sub">измерения ТЧХ</span></div>
+  <nav class="nav">
+    <a href="/" class="{{ 'active' if page == 'dashboard' else '' }}">Обзор</a>
+    <a href="/measurements" class="{{ 'active' if page == 'measurements' else '' }}">Измерения</a>
+    <a href="/runs" class="{{ 'active' if page == 'runs' else '' }}">Запуски</a>
+    <a href="/log" class="{{ 'active' if page == 'log' else '' }}">Журнал</a>
+  </nav>
+  <div class="userbox">
+    <span class="badge {{ 'badge-admin' if is_admin else 'badge-operator' }}">{{ role or "Оператор ПСИ" }}</span>
+    <span class="username">{{ username }}</span>
+    <a href="/logout" class="btn btn-ghost btn-small">Выход</a>
+  </div>
+</header>
+{% endif %}
+<main class="{% if not username %}login-wrap{% endif %}">
+{% if error %}<div class="alert alert-error">{{ error }}</div>{% endif %}
+{% block content %}{% endblock %}
+</main>
+{% block scripts %}{% endblock %}
+</body>
+</html>

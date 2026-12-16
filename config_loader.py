@@ -15,8 +15,47 @@ DEFAULT_CONFIG = {
     'password': '43FPa!29S8HQeAW',
     'database': 'coordinator',
     'charset': 'cp1251',
-    'serial': '004'
+    'serial': '004',
+    # --- Веб-интерфейс (FastAPI) ---
+    'web_enabled': '1',
+    'web_host': '0.0.0.0',      # 0.0.0.0 = доступ из общей сети (LAN)
+    'web_port': '8000',
+    # --- Почтовый лог (P_Mail_Server_console) ---
+    'mail_enabled': '1',
+    'mail_host': '127.0.0.1',   # SMTP-сервер P_Mail_Server_console
+    'mail_port': '8025',
+    'mail_user': '',            # учётная запись для SMTP AUTH (если требуется)
+    'mail_password': '',
+    'mail_domain': 'example.local',
+    'mail_from': 'tch2200',     # отправитель: tch2200@<mail_domain>
+    'mail_timeout': '10',
+    # --- Авторизация (таблица пользователей MySQL, как в RoketBot) ---
+    'auth_users_table': 'пользователи',
+    'auth_roles_table': 'users_roles_id',
+    'auth_admin_role': 'Администратор',
+    'auth_operator_role': 'Оператор ПСИ',
+    'auth_session_hours': '12',
+    'auth_default_admin_password': 'admin',  # пароль admin при первом старте (сменить!)
+    # --- Запись измерений ---
+    'sqlite_timeout': '3',      # сек. ожидания блокировки SQLite (read-only)
+    'sync_state_file': 'sync_state.json',
 }
+
+
+def get_bool(config: Dict[str, str], key: str, default: bool = False) -> bool:
+    """Читает логический параметр из конфига ('1', 'yes', 'true', 'да')."""
+    raw = str(config.get(key, '')).strip().lower()
+    if not raw:
+        return default
+    return raw in ('1', 'yes', 'true', 'да', 'on', 'вкл')
+
+
+def get_int(config: Dict[str, str], key: str, default: int = 0) -> int:
+    """Читает целочисленный параметр из конфига."""
+    try:
+        return int(str(config.get(key, '')).strip())
+    except (ValueError, TypeError):
+        return default
 
 
 def read_or_create_settings(settings_file='settings.cfg') -> Dict[str, str]:
