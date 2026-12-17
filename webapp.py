@@ -82,10 +82,11 @@ def db_conn():
     Ограничения (web_db_connect_timeout / web_lock_wait_timeout, сек) не дают
     странице «висеть вечно», если MySQL недоступен или таблица заблокирована
     долгой вставкой/ALTER: запрос завершится ошибкой с понятным сообщением
-    («Ошибка БД…»), а не бесконечной загрузкой в браузере. Дополнительно
-    задаётся серверный лимит времени выполнения SELECT (MariaDB
-    max_statement_time / MySQL max_execution_time) — он работает даже для
-    таблиц MyISAM, чьи блокировки не контролируются innodb_lock_wait_timeout.
+    («Ошибка БД…»), а не бесконечной загрузкой в браузере. Таблицы данных
+    MyISAM блокируются записью целиком, поэтому lock_wait_timeout на них не
+    действует; дополнительно задаётся серверный лимит времени выполнения
+    SELECT (MariaDB max_statement_time / MySQL max_execution_time) — он
+    прерывает и «очередь за импортом».
     """
     cfg = APP_CONFIG
     conn = mysql.connector.connect(
@@ -95,11 +96,10 @@ def db_conn():
     try:
         lock_wait = _setting_int(cfg, "web_lock_wait_timeout", 10)
         cur = conn.cursor()
-        for var in ("lock_wait_timeout", "innodb_lock_wait_timeout"):
-            try:
-                cur.execute(f"SET SESSION {var} = {lock_wait}")
-            except MySQLError:
-                pass  # переменная не поддерживается сервером — работает без неё
+        try:
+            cur.execute(f"SET SESSION lock_wait_timeout = {lock_wait}")
+        except MySQLError:
+            pass  # переменная не поддерживается сервером — работает без неё
         # серверный лимит длительности SELECT (сек в MariaDB, мс в MySQL)
         for sql in (f"SET SESSION max_statement_time = {lock_wait}",
                     f"SET SESSION max_execution_time = {lock_wait * 1000}"):

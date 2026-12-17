@@ -1,5 +1,46 @@
 # История изменений
 
+## 2026-12-17 (вечер) — конвертация в InnoDB отменена, таблицы остаются в MyISAM
+
+По решению эксплуатации автоконвертация MyISAM → InnoDB убрана: ALTER
+ENGINE копирует таблицу целиком под монопольной блокировкой, и на всё
+время копирования «Обзор» (как и любая страница с БД) стоит в очереди —
+в логе 2026-12-17 14:05 это видно как «Обзор: ошибка БД за 10025 мс:
+1969 (70100) max_statement_time exceeded» сразу после старта синхронизации.
+
+### Изменено
+
+* `To_msql.py`: DDL всех 6 таблиц данных возвращён на `ENGINE=MyISAM`;
+  удалены `convert_myisam_to_innodb()`, `table_engine()` и вызов
+  автоконвертации из `create_mysql_tables_if_not_exist` (при старте
+  выполняются только CREATE TABLE и ALTER TABLE ADD COLUMN).
+* Удалён ручной инструмент `tools/convert_to_innodb.py`.
+* `webapp.db_conn()`: убран сессионный `innodb_lock_wait_timeout`
+  (InnoDB-переменная без InnoDB-таблиц); сохранены
+  `lock_wait_timeout`, `max_statement_time` (MariaDB) /
+  `max_execution_time` (MySQL) и `connection_timeout` — именно они
+  превращают «вечную» загрузку в «Ошибка БД …» через 10 с.
+* Тесты: вместо InnoDB-проверок — защита от возврата конвертации
+  (DDL = MyISAM; при старте запрещён `ALTER TABLE … ENGINE=…`);
+  42 passed.
+* docs: database.md, troubleshooting.md — поведение MyISAM во время
+  импорта, кто блокирует «Обзор» и что считать ожидаемым.
+
+### Где «висит» «Обзор» (анализ запросов, без изменения поведения)
+
+Страница `/` выполняет 5 запросов: `SELECT COUNT(*)` по
+`tch2200_msk_id`, `tch2200_measurement_data`, `tch2200_item_run`,
+затем «последние МСК» и «последние события sync_log» (LIMIT 12).
+Зависает первый же `COUNT(*)` — в логе нет строки «Обзор: COUNT(*) за …»
+до ошибки. Блокируют его на MyISAM: пакетный
+`INSERT IGNORE INTO tch2200_measurement_data` (executemany, до 1000 строк,
+один commit на каталог МСК), `ALTER TABLE tch2200_measurement_data
+ADD COLUMN` при новых колонках item.*.db и `INSERT INTO tch2200_msk_id` /
+`sync_log` — все держат монопольную блокировку таблицы, и SELECT встаёт
+в очередь до окончания импорта бэклога. Таймауты 10 с (см. выше)
+ограничивают ожидание; вход работает, т.к. таблицу пользователей импорт
+не трогает.
+
 ## 2026-12-17 — доработка `fix/web-hang-myisam-locks`: вход работает, всё после него виснет
 
 ### Исправлено
