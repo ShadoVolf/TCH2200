@@ -1,0 +1,47 @@
+name: Windows one-file release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (for example v1.0.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Build single-file executable
+        run: python -m PyInstaller --clean --noconfirm to_mysql_web.spec
+
+      - name: Create release and upload executable
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Release tag must use the vMAJOR.MINOR.PATCH format."
+          }
+          gh release create "$env:RELEASE_TAG" dist/to_mysql_web.exe `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --title "TCH2200 $env:RELEASE_TAG" `
+            --generate-notes `
+            --target "$env:GITHUB_SHA"

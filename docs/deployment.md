@@ -34,6 +34,22 @@ firewall-cmd --permanent --add-port=8000/tcp && firewall-cmd --reload
 > Один экземпляр синхронизации на каталог данных. `webapp.py` и `To_msql.py`
 > одновременно не запускать.
 
+### Сборка Windows EXE (один файл)
+
+Сборку выполняйте на Windows из корня репозитория:
+
+```powershell
+py -m pip install -r requirements.txt pyinstaller
+py -m PyInstaller --clean --noconfirm to_mysql_web.spec
+```
+
+Готовый `dist\to_mysql_web.exe` запускает веб-интерфейс с фоновой
+синхронизацией и оставляет консоль открытой для журналов. Держите
+`settings.cfg` и рабочие файлы рядом с EXE и запускайте его из этого
+каталога: настройки не встраиваются в бинарный файл. Шаблоны и `static`
+включены в сборку. Чтобы создать GitHub-релиз с EXE, запустите workflow
+**Windows one-file release** из этой ветки с тегом вида `v1.0.0`.
+
 Файлы программы желательно держать на локальном диске станции
 (`C:\TCH2200`), а каталог данных `RunFileDirectory` — как настроено ПО станка.
 
