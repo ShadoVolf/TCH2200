@@ -1,12 +1,9 @@
 name: Windows one-file release
 
 on:
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Release tag (for example v1.0.0)
-        required: true
-        type: string
+  push:
+    branches:
+      - pyinstaller-to-mysql-web
 
 permissions:
   contents: write
@@ -34,7 +31,7 @@ jobs:
       - name: Create release and upload executable
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: v1.0.0
         shell: pwsh
         run: |
           if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') {
