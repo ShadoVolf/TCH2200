@@ -175,25 +175,29 @@ def test_smtp_error_logged_once_per_window(monkeypatch, caplog):
     mail.stop(timeout=5)
 
 
-def test_handler_filters_connector_noise(monkeypatch):
-    """Служебные INFO mysql.connector не пересылаются почтой."""
+def test_handler_forwards_warning_and_error_only(monkeypatch):
+    """В почту уходят только WARNING/ERROR: INFO-поток консоли (HTTP-лог,
+    пошаговый лог входа, SQL-лог) иначе мгновенно исчерпывает лимит писем.
+    Служебные INFO и шум mysql.connector не пересылаются вовсе."""
     import logging as _logging
     from mail_logger import MailLoggingHandler
     mail = make_logger()
     accepted = []
     monkeypatch.setattr(mail, "log",
                         lambda level, subject, body="": accepted.append(subject) or True)
-    handler = MailLoggingHandler(mail)
+    handler = MailLoggingHandler(mail)  # уровень по умолчанию WARNING
     root = _logging.getLogger()
     root.addHandler(handler)
     old_level = root.level
     root.setLevel(_logging.INFO)  # как в приложении: basicConfig(level=INFO)
     try:
-        _logging.getLogger("mysql.connector").info("package: mysql.connector.plugins")
-        _logging.getLogger("mysql.connector.plugins").info("plugin_name: x")
+        _logging.getLogger("mysql.connector").warning("plugin failed: x")
         _logging.getLogger("To_msql").info("Таблицы MySQL проверены/созданы.")
+        _logging.getLogger("webapp").info("HTTP: GET / — начало запроса")
+        _logging.getLogger("webapp").warning("Обзор: ошибка БД за 10292 мс")
+        _logging.getLogger("webapp").error("Не удалось переподключиться")
     finally:
         root.setLevel(old_level)
         root.removeHandler(handler)
         handler.close()
-    assert accepted == ["Таблицы MySQL проверены/созданы."]
+    assert accepted == ["Обзор: ошибка БД за 10292 мс", "Не удалось переподключиться"]

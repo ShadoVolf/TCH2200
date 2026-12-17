@@ -37,6 +37,8 @@ from typing import Optional
 import mysql.connector
 from mysql.connector import Error as MySQLError
 
+import sql_logging
+
 logger = logging.getLogger(__name__)
 
 ROLE_ADMIN = "Администратор"
@@ -81,8 +83,7 @@ def _connect(config: dict):
     except ValueError:
         timeout = 10
     params["connection_timeout"] = max(1, min(3600, timeout))
-    conn = mysql.connector.connect(**params)
-    return conn
+    return sql_logging.wrap_connection(mysql.connector.connect(**params))
 
 
 # ------------------------------------------------------------- сессии

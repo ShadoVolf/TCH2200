@@ -31,8 +31,11 @@ DEFAULT_CONFIG = {
     'mail_domain': 'example.local',
     'mail_from': 'tch2200',     # отправитель: tch2200@<mail_domain>
     'mail_timeout': '10',
+    'mail_max_per_minute': '30',    # защита почтового сервера от шторма
     'mail_retry_cache': '100',      # писем, удерживаемых при сбоях SMTP
     'mail_retry_log_seconds': '300',  # период WARNING о недоступности SMTP
+    # --- SQL-лог в консоль (диагностика «зависших» запросов) ---
+    'sql_log_enabled': '1',     # писать каждый SQL-запрос до выполнения
     # --- Авторизация (таблица пользователей MySQL, как в RoketBot) ---
     'auth_users_table': 'пользователи',
     'auth_roles_table': 'users_roles_id',

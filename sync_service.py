@@ -31,6 +31,7 @@ import mysql.connector
 from mysql.connector import Error as MySQLError
 
 from config_loader import get_bool, get_int, get_local_ip, load_settings, read_or_create_settings
+import sql_logging
 from sync_config import create_config_tables
 from To_msql import (create_mysql_tables_if_not_exist, get_machine_id_by_serial,
                      get_machine_ip_by_serial, load_file_state, log_sync,
@@ -146,7 +147,7 @@ class SyncWorker(threading.Thread):
     def _connect(self) -> bool:
         sql_config = {k: self.config[k] for k in ["host", "user", "password", "database", "charset"]}
         try:
-            self.mysql_conn = mysql.connector.connect(**sql_config)
+            self.mysql_conn = sql_logging.wrap_connection(mysql.connector.connect(**sql_config))
             logger.info("Соединение с MySQL установлено.")
             return True
         except MySQLError as e:

@@ -15,6 +15,7 @@ from sync_config import create_config_tables, sync_config_from_sqlite
 from sqlite_cleanup import (DIRNAME_PATTERN, cleanup_details, cleanup_sqlite,
                             file_signature, stats_summary)
 from mail_logger import MailLoggingHandler, init_mail_logger
+from sql_logging import set_enabled as set_sql_log, wrap_connection
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -769,13 +770,16 @@ def main():
     set_sqlite_timeout(config.get('sqlite_timeout', 3))
     state_file = str(config.get('sync_state_file', 'sync_state.json')).strip() or 'sync_state.json'
 
-    # почтовый лог: app_log/app_warning/app_error + пересылка logger -> почта
+    # почтовый лог: app_log/app_warning/app_error + пересылка WARNING/ERROR
+    # (INFO-письма — только явные вызовы mail.info, см. MailLoggingHandler)
     mail = init_mail_logger(config)
     if mail is not None:
-        logging.getLogger().addHandler(MailLoggingHandler(mail))
+        logging.getLogger().addHandler(MailLoggingHandler(mail, level=logging.WARNING))
+    # SQL-запросы в консоль до выполнения (диагностика «зависших» запросов)
+    set_sql_log(get_bool(config, "sql_log_enabled", True))
 
     try:
-        mysql_conn = mysql.connector.connect(**sql_config)
+        mysql_conn = sql_logging.wrap_connection(mysql.connector.connect(**sql_config))
         logger.info("Соединение с MySQL установлено.")
     except MySQLError as e:
         logger.error(f"Не удалось подключиться к MySQL: {e}")

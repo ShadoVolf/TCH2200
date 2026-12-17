@@ -36,6 +36,7 @@ from fastapi.templating import Jinja2Templates
 import auth
 from config_loader import get_bool, get_int, get_local_ip, read_or_create_settings
 from mail_logger import MailLoggingHandler, get_mail_logger, init_mail_logger
+import sql_logging
 from sync_config import create_config_tables
 from sync_service import SyncWorker, build_worker
 from To_msql import create_mysql_tables_if_not_exist
@@ -89,10 +90,11 @@ def db_conn():
     прерывает и «очередь за импортом».
     """
     cfg = APP_CONFIG
-    conn = mysql.connector.connect(
-        host=cfg.get("host"), user=cfg.get("user"), password=cfg.get("password"),
-        database=cfg.get("database"), charset=cfg.get("charset", "cp1251"),
-        connection_timeout=_setting_int(cfg, "web_db_connect_timeout", 10))
+    conn = sql_logging.wrap_connection(
+        mysql.connector.connect(
+            host=cfg.get("host"), user=cfg.get("user"), password=cfg.get("password"),
+            database=cfg.get("database"), charset=cfg.get("charset", "cp1251"),
+            connection_timeout=_setting_int(cfg, "web_db_connect_timeout", 10)))
     try:
         lock_wait = _setting_int(cfg, "web_lock_wait_timeout", 10)
         cur = conn.cursor()
@@ -572,16 +574,22 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s - %(levelname)s - %(name)s - %(message)s")
+    # SQL-запросы в консоль до выполнения (диагностика «зависших» запросов)
+    sql_logging.set_enabled(get_bool(config, "sql_log_enabled", True))
     mail = init_mail_logger(config, context=f"web {get_local_ip()}")
     if mail is not None:
-        logging.getLogger().addHandler(MailLoggingHandler(mail))
+        # в почту уходят только WARNING/ERROR (app_warning/app_error);
+        # INFO-письма — только явные вызовы mail.info(...), иначе каждое
+        # сообщение консоли уходит в app_log и мгновенно исчерпывает лимит
+        logging.getLogger().addHandler(MailLoggingHandler(mail, level=logging.WARNING))
 
     # таблицы данных и таблицы пользователей (роли Администратор / Оператор ПСИ)
     try:
         import mysql.connector as _mc
-        conn = _mc.connect(host=config["host"], user=config["user"],
-                           password=config["password"], database=config["database"],
-                           charset=config.get("charset", "cp1251"))
+        conn = sql_logging.wrap_connection(
+            _mc.connect(host=config["host"], user=config["user"],
+                        password=config["password"], database=config["database"],
+                        charset=config.get("charset", "cp1251")))
         create_mysql_tables_if_not_exist(conn)
         create_config_tables(conn, config["serial"])
         report = auth.ensure_auth_tables(config)

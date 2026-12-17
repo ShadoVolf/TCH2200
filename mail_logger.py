@@ -85,6 +85,7 @@ def mail_config_from_settings(config: dict) -> MailConfig:
         domain=str(config.get("mail_domain", "example.local")).strip() or "example.local",
         mail_from=str(config.get("mail_from", "tch2200")).strip() or "tch2200",
         timeout=get_int(config, "mail_timeout", 10) or 10,
+        max_per_minute=get_int(config, "mail_max_per_minute", 30) or 30,
         retry_cache=get_int(config, "mail_retry_cache", 100) or 100,
         retry_log_seconds=get_int(config, "mail_retry_log_seconds", 300) or 300,
     )
@@ -324,18 +325,25 @@ def get_mail_logger() -> MailLogger | None:
 class MailLoggingHandler(logging.Handler):
     """Перенаправляет записи logging в почтовый лог по уровню.
 
-    Подключается к корневому logger'у: ERROR -> app_error,
-    WARNING -> app_warning, INFO -> app_log. События самого
-    mail_logger пропускаются (защита от самозацикливания).
-    Служебные сообщения сторонних библиотек (mysql.connector
-    пишет INFO о загрузке плагинов авторизации при каждом соединении)
+    Подключается к корневому logger'у: WARNING -> app_warning,
+    ERROR/CRITICAL -> app_error. По умолчанию пересылает только WARNING
+    и выше: в журнале консоли десятки INFO-записей на каждый запрос и
+    вход (HTTP-лог, пошаговый лог авторизации, SQL-лог) — если зеркалиро-
+    вать их в app_log, лимит 30 писем/мин исчерпывается за первый же
+    вход и остальные письма отбрасываются. INFO-письма отправляются
+    только явными вызовами mail.info(...) («Вход в веб-интерфейс»,
+    «Новые данные», «Запуск синхронизации» и т.п.).
+
+    События самого mail_logger пропускаются (защита от самозацикливания).
+    Служебные сообщения сторонних библиотек (mysql.connector пишет INFO
+    о загрузке плагинов авторизации при каждом соединении)
     отфильтровываются: это шум, а не события приложения.
     """
 
     # логгеры, чьи записи не пересылаются почтой
     _NOISY_LOGGERS = ("mysql.connector", "mail_logger")
 
-    def __init__(self, mail: MailLogger, level: int = logging.INFO):
+    def __init__(self, mail: MailLogger, level: int = logging.WARNING):
         super().__init__(level=level)
         self._mail = mail
 
