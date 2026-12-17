@@ -13,3 +13,5 @@ sync_state.json.tmp
 
 # Логи
 *.log
+/build
+dist/to_mysql_web.exe
