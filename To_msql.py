@@ -306,6 +306,11 @@ def create_mysql_tables_if_not_exist(mysql_conn):
                     f"ALTER TABLE tch2200_measurement_data ADD COLUMN {quote_ident(col_name)} {col_type}")
                 logger.info(f"Добавлена колонка {col_name} в tch2200_measurement_data")
 
+        # Существующие таблицы могут остаться в MyISAM (созданы старой
+        # версией): конвертируем в InnoDB, иначе импорт блокирует чтение
+        # «Обзора» (см. convert_myisam_to_innodb).
+        convert_myisam_to_innodb(mysql_conn)
+
         mysql_conn.commit()
         logger.info("Таблицы MySQL проверены/созданы.")
     except MySQLError as e:
@@ -313,6 +318,71 @@ def create_mysql_tables_if_not_exist(mysql_conn):
         raise
     finally:
         cursor.close()
+
+
+# Таблицы данных, участвующие в импорте и чтении веб-интерфейсом
+# (совпадают со списком в tools/convert_to_innodb.py).
+TCH2200_DATA_TABLES = (
+    "tch2200_msk_id",
+    "tch2200_item_run",
+    "tch2200_measurement_data",
+    "sync_log",
+    "files",
+    "saunders",
+)
+
+
+def table_engine(mysql_conn, table):
+    """Возвращает движок таблицы ('myisam'/'innodb'/... или None, если нет)."""
+    cursor = mysql_conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT ENGINE FROM information_schema.tables "
+            "WHERE table_schema = DATABASE() AND table_name = %s", (table,))
+        row = cursor.fetchone()
+        return str(row[0]).lower() if row else None
+    finally:
+        cursor.close()
+
+
+def convert_myisam_to_innodb(mysql_conn) -> int:
+    """Конвертирует таблицы данных из MyISAM в InnoDB при старте.
+
+    Зачем: MyISAM блокирует таблицу целиком на время INSERT/ALTER, и SELECT
+    «Обзора» встаёт в очередь без таймаута — после входа страница «висит»,
+    а вместе с ней (из-за блокировки event loop) и весь веб-интерфейс.
+    CREATE TABLE IF NOT EXISTS не трогает уже существующие таблицы, поэтому
+    у баз, созданных старой версией, таблицы остаются в MyISAM. Теперь
+    конвертация выполняется автоматически при каждом старте (если все
+    таблицы уже в InnoDB — это быстрая проверка без ALTER).
+
+    Возвращает число сконвертированных таблиц; ошибка конвертации одной
+    таблицы не прерывает старт (пишется в лог).
+    """
+    converted = 0
+    for table in TCH2200_DATA_TABLES:
+        try:
+            engine = table_engine(mysql_conn, table)
+            if engine is None:
+                continue  # таблицы ещё нет — CREATE создаст её в InnoDB
+            if engine == "innodb":
+                continue
+            logger.info(f"Таблица {table} в движке {engine} — конвертирую в "
+                        "InnoDB (копирование данных, может занять время)...")
+            started = time.monotonic()
+            cursor = mysql_conn.cursor()
+            try:
+                cursor.execute(f"ALTER TABLE {quote_ident(table)} ENGINE=InnoDB")
+            finally:
+                cursor.close()
+            converted += 1
+            logger.info(f"Таблица {table}: {engine} -> InnoDB готово за "
+                        f"{time.monotonic() - started:.1f} с")
+        except MySQLError as e:
+            logger.error(f"Не удалось конвертировать таблицу {table} в InnoDB: "
+                         f"{e} — веб-интерфейс может «висеть» во время импорта; "
+                         "выполните вручную: python tools/convert_to_innodb.py --yes")
+    return converted
 
 
 def parse_dirname(dirname):

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -164,3 +165,82 @@ def test_convert_tool_alters_only_myisam(monkeypatch, capsys):
     assert alters == ["ALTER TABLE sync_log ENGINE=InnoDB"]
     assert "уже InnoDB" in out
     assert "users" not in out  # таблицы не из списка TCH2200 не трогаются
+
+
+# ---------------------------------------- автоконвертация при старте
+def test_auto_convert_myisam_to_innodb(monkeypatch, caplog):
+    """convert_myisam_to_innodb(): ALTER только для таблиц не в InnoDB.
+
+    CREATE TABLE IF NOT EXISTS не трогает существующие таблицы, поэтому у
+    баз старой версии они остаются в MyISAM и блокируют «Обзор». Функция
+    вызывается при старте и конвертирует их автоматически.
+    """
+    engines = {"tch2200_msk_id": "InnoDB", "tch2200_item_run": "MyISAM",
+               "tch2200_measurement_data": "myisam", "sync_log": None,
+               "files": "Aria", "saunders": "InnoDB"}
+    executed = []
+
+    class FakeCursor:
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+
+        def fetchone(self):
+            sql, params = executed[-1]
+            if "information_schema" in sql:
+                engine = engines.get(params[0])
+                return (engine,) if engine else None
+            return None
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def commit(self):
+            pass
+
+        def close(self):
+            pass
+
+    conn = FakeConn()
+    with caplog.at_level(logging.INFO, logger="To_msql"):
+        changed = To_msql.convert_myisam_to_innodb(conn)
+    alters = [s for s, _ in executed if s.startswith("ALTER TABLE")]
+    assert alters == ["ALTER TABLE `tch2200_item_run` ENGINE=InnoDB",
+                      "ALTER TABLE `tch2200_measurement_data` ENGINE=InnoDB",
+                      "ALTER TABLE `files` ENGINE=InnoDB"]
+    assert changed == 3
+    # отсутствие таблицы (sync_log: None) не вызывает ALTER и не падает
+    assert not any("`sync_log`" in s for s, _ in executed)
+    text = "\n".join(r.message for r in caplog.records)
+    assert "tch2200_item_run" in text  # в логе видно, что конвертируется
+
+
+def test_create_tables_runs_auto_convert(monkeypatch):
+    """create_mysql_tables_if_not_exist вызывает автоконвертацию при старте."""
+    calls = []
+
+    class FakeCursor:
+        def execute(self, sql, params=None):
+            pass
+
+        def fetchone(self):
+            return None
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr(To_msql, "convert_myisam_to_innodb",
+                        lambda conn: calls.append(conn) or 0)
+    conn = FakeConn()
+    To_msql.create_mysql_tables_if_not_exist(conn)
+    assert calls == [conn]  # функция вызвана один раз с переданным conn

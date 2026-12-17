@@ -171,6 +171,18 @@ def _verify_password(stored: str, given: str) -> bool:
     return False
 
 
+def _password_method(stored: str, given: str) -> str:
+    """Как сверялся пароль — только для лога (сам пароль не печатается)."""
+    stored = str(stored or "")
+    if secrets.compare_digest(stored.encode("utf-8"), given.encode("utf-8")):
+        return "открытый текст"
+    h = stored.strip().lower()
+    algo = {32: "MD5", 40: "SHA-1", 64: "SHA-256"}.get(len(h))
+    if algo and all(c in "0123456789abcdef" for c in h):
+        return f"хеш {algo}"
+    return "неизвестный формат"
+
+
 def _table_columns(conn, table: str) -> list[str]:
     """Колонки таблицы в текущей схеме (пустой список = таблицы нет)."""
     cursor = conn.cursor()
@@ -225,15 +237,28 @@ def _resolve_role_name(conn, roles_table: str, role_id) -> Optional[str]:
 
 
 def _authenticate_db(config: dict, username: str, password: str) -> dict:
+    """Проверка логина/пароля по БД с пошаговым логом в консоль.
+
+    Каждая строка показывает, на каком шаге находится проверка входа и
+    сколько он занял; пароль нигде не печатается. Помогает увидеть на месте,
+    почему вход не проходит (нет таблицы/колонок, пользователь не найден,
+    пароль не совпал, роль не разрешена) или долго выполняется.
+    """
     users_table = _cfg(config, "auth_users_table", "пользователи")
     roles_table = _cfg(config, "auth_roles_table", "users_roles_id")
     admin_role = _cfg(config, "auth_admin_role", ROLE_ADMIN)
     operator_role = _cfg(config, "auth_operator_role", ROLE_OPERATOR)
+    t0 = time.perf_counter()
     conn = _connect(config)
+    logger.info(f"Авторизация: подключение к MySQL {config.get('host')}/"
+                f"{config.get('database')} — готово за "
+                f"{(time.perf_counter() - t0) * 1000:.0f} мс")
     deny = {"ok": False, "mode": "db"}
     try:
         columns = _table_columns(conn, users_table)
         if not columns and users_table.lower() != "users":
+            logger.info(f"Авторизация: таблица '{users_table}' не найдена — "
+                        "пробую таблицу 'users'")
             users_table = "users"
             columns = _table_columns(conn, users_table)
         if not columns:
@@ -245,32 +270,57 @@ def _authenticate_db(config: dict, username: str, password: str) -> dict:
         if not login_col or not password_col:
             raise AuthUnavailable(
                 f"В таблице {users_table!r} не найдены колонки логина/пароля")
+        logger.info(f"Авторизация: таблица '{users_table}', колонки: "
+                    f"логин='{login_col}', пароль='{password_col}', "
+                    f"роль='{role_col or '—'}'")
         cursor = conn.cursor()
         try:
+            t_q = time.perf_counter()
             cursor.execute(
                 f"SELECT * FROM `{users_table}` WHERE `{login_col}` = %s LIMIT 1",
                 (username,))
             row = cursor.fetchone()
+            logger.info(f"Авторизация: поиск пользователя '{username}' в "
+                        f"'{users_table}' — {'найден' if row else 'НЕ найден'} "
+                        f"за {(time.perf_counter() - t_q) * 1000:.0f} мс")
             if row is None:
                 return {**deny, "error": "Неверный логин или пароль"}
             names = [c[0] for c in cursor.description]
             record = dict(zip(names, row))
         finally:
             cursor.close()
-        if not _verify_password(str(record.get(password_col) or ""), password):
+        ok = _verify_password(str(record.get(password_col) or ""), password)
+        if not ok:
+            stored = str(record.get(password_col) or "")
+            logger.info(f"Авторизация: пароль для '{username}' НЕ совпал "
+                        f"(в БД {'пустой пароль' if not stored.strip() else _password_method(stored, password)}) — отказ")
             return {**deny, "error": "Неверный логин или пароль"}
+        logger.info(f"Авторизация: пароль для '{username}' совпал "
+                    f"({_password_method(str(record.get(password_col) or ''), password)})")
         role_id = record.get(role_col) if role_col else None
         if role_id in (None, ""):
+            logger.info(f"Авторизация: у пользователя '{username}' не указана роль — отказ")
             return {**deny,
                     "error": f"У пользователя не указана роль (нужна «{admin_role}» "
                              f"или «{operator_role}»)"}
+        t_r = time.perf_counter()
         role_name = _resolve_role_name(conn, roles_table, role_id) or str(role_id)
+        logger.info(f"Авторизация: роль id={role_id} → '{role_name}' за "
+                    f"{(time.perf_counter() - t_r) * 1000:.0f} мс")
         if role_name.lower() == admin_role.strip().lower():
+            logger.info(f"Авторизация: вход разрешён для '{username}' "
+                        f"(роль «{role_name}», полный доступ) — итог за "
+                        f"{(time.perf_counter() - t0) * 1000:.0f} мс")
             return {"ok": True, "mode": "db", "username": username,
                     "role": role_name, "is_admin": True}
         if role_name.lower() == operator_role.strip().lower():
+            logger.info(f"Авторизация: вход разрешён для '{username}' "
+                        f"(роль «{role_name}», только просмотр) — итог за "
+                        f"{(time.perf_counter() - t0) * 1000:.0f} мс")
             return {"ok": True, "mode": "db", "username": username,
                     "role": role_name, "is_admin": False}
+        logger.info(f"Авторизация: вход отклонён для '{username}' — роль "
+                    f"«{role_name}» не в списке разрешённых")
         return {**deny,
                 "error": f"Роль «{role_name}» не разрешена: доступны только "
                          f"«{admin_role}» и «{operator_role}»"}

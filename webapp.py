@@ -22,6 +22,7 @@ import csv
 import io
 import logging
 import os
+import time
 from contextlib import contextmanager
 
 import mysql.connector
@@ -81,7 +82,10 @@ def db_conn():
     Ограничения (web_db_connect_timeout / web_lock_wait_timeout, сек) не дают
     странице «висеть вечно», если MySQL недоступен или таблица заблокирована
     долгой вставкой/ALTER: запрос завершится ошибкой с понятным сообщением
-    («Ошибка БД…»), а не бесконечной загрузкой в браузере.
+    («Ошибка БД…»), а не бесконечной загрузкой в браузере. Дополнительно
+    задаётся серверный лимит времени выполнения SELECT (MariaDB
+    max_statement_time / MySQL max_execution_time) — он работает даже для
+    таблиц MyISAM, чьи блокировки не контролируются innodb_lock_wait_timeout.
     """
     cfg = APP_CONFIG
     conn = mysql.connector.connect(
@@ -94,6 +98,13 @@ def db_conn():
         for var in ("lock_wait_timeout", "innodb_lock_wait_timeout"):
             try:
                 cur.execute(f"SET SESSION {var} = {lock_wait}")
+            except MySQLError:
+                pass  # переменная не поддерживается сервером — работает без неё
+        # серверный лимит длительности SELECT (сек в MariaDB, мс в MySQL)
+        for sql in (f"SET SESSION max_statement_time = {lock_wait}",
+                    f"SET SESSION max_execution_time = {lock_wait * 1000}"):
+            try:
+                cur.execute(sql)
             except MySQLError:
                 pass  # переменная не поддерживается сервером — работает без неё
         cur.close()
@@ -142,6 +153,39 @@ def create_app(config: dict) -> FastAPI:
                 return RedirectResponse(f"/login?next={path}", status_code=302)
         return await call_next(request)
 
+    @app.middleware("http")
+    async def access_log_middleware(request: Request, call_next):
+        """Подробный лог HTTP-запросов в консоль.
+
+        Для страниц (не /static, не /api) печатается строка начала запроса —
+        «зависший» запрос виден в консоли как начало без завершения; строка
+        завершения показывает статус, пользователя и длительность. Опрос
+        /api/status и статика логируются, только если обрабатывались дольше
+        1 с (иначе каждые 10 с засоряли бы консоль).
+        """
+        started = time.perf_counter()
+        method, path = request.method, request.url.path
+        client_ip = request.client.host if request.client else "unknown"
+        is_page = not (path.startswith("/static/") or path.startswith("/api/"))
+        if is_page:
+            logger.info(f"HTTP: {method} {path} — начало запроса (IP {client_ip})")
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception(f"HTTP: {method} {path} — исключение через "
+                             f"{(time.perf_counter() - started) * 1000:.0f} мс")
+            raise
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        session = getattr(request.state, "session", None) or {}
+        who = session.get("username") or "не авторизован"
+        if is_page:
+            logger.info(f"HTTP: {method} {path} → {response.status_code} "
+                        f"за {elapsed_ms:.0f} мс ({who})")
+        elif elapsed_ms > 1000:
+            logger.warning(f"HTTP: {method} {path} → {response.status_code} "
+                           f"за {elapsed_ms:.0f} мс ({who}) — подозрительно долго")
+        return response
+
     def base_ctx(request: Request, **extra) -> dict:
         session = getattr(request.state, "session", None) or {}
         ctx = {
@@ -171,29 +215,42 @@ def create_app(config: dict) -> FastAPI:
                                            "error": error})
 
     @app.post("/login")
-    async def login(request: Request, username: str = Form(default=""),
-                    password: str = Form(default=""), next: str = Form(default="/")):
+    def login(request: Request, username: str = Form(default=""),
+              password: str = Form(default=""), next: str = Form(default="/")):
         ip = request.client.host if request.client else "unknown"
+        t0 = time.perf_counter()
+        logger.info(f"Вход: попытка входа, пользователь='{username[:64]}', IP={ip}")
         if not auth.login_allowed(ip):
+            logger.warning(f"Вход: отклонён — превышен лимит попыток с IP {ip} "
+                           "(не более 8 за минуту)")
             return RedirectResponse("/login?error=Слишком+много+попыток+входа+—+подождите+минуту",
                                     status_code=302)
+        # auth.authenticate печатает в консоль пошаговый лог проверки
+        # (подключение, таблица, поиск пользователя, пароль, роль)
         result = auth.authenticate(APP_CONFIG, username, password)
         mail = get_mail_logger()
         if not result.get("ok"):
-            logger.warning(f"Неудачная попытка входа ({ip}): {result.get('error')}")
+            logger.warning(f"Вход: ОТКАЗ, пользователь='{username[:64]}' (IP {ip}): "
+                           f"{result.get('error')} "
+                           f"[{(time.perf_counter() - t0) * 1000:.0f} мс]")
             if mail is not None:
                 mail.warning("Неудачная попытка входа",
                              f"IP: {ip}\nЛогин: {username[:64]}\nПричина: {result.get('error')}")
             from urllib.parse import quote
             return RedirectResponse(f"/login?error={quote(result.get('error', 'Ошибка входа'))}",
                                     status_code=302)
+        safe_next = next if next.startswith("/") and not next.startswith("//") else "/"
         token = auth.create_session(APP_CONFIG, result["username"],
                                     result["role"], result["is_admin"])
-        logger.info(f"Вход: {result['username']} (роль: {result['role']}, IP: {ip})")
+        ttl_hours = auth.session_ttl_seconds(APP_CONFIG) / 3600
+        logger.info(f"Вход: OK пользователь='{result['username']}' "
+                    f"(роль: {result['role']}, админ: {'да' if result['is_admin'] else 'нет'}, "
+                    f"IP: {ip}) — сессия {token[:8]}… (TTL {ttl_hours:.0f} ч), "
+                    f"redirect → {safe_next} "
+                    f"[всего {(time.perf_counter() - t0) * 1000:.0f} мс]")
         if mail is not None:
             mail.info("Вход в веб-интерфейс",
                       f"Пользователь: {result['username']}\nРоль: {result['role']}\nIP: {ip}")
-        safe_next = next if next.startswith("/") and not next.startswith("//") else "/"
         response = RedirectResponse(safe_next, status_code=302)
         response.set_cookie(auth.SESSION_COOKIE, token,
                             max_age=auth.session_ttl_seconds(APP_CONFIG),
@@ -213,12 +270,17 @@ def create_app(config: dict) -> FastAPI:
 
     # ---------------------------------------------------------------- обзор
     @app.get("/", response_class=HTMLResponse)
-    async def dashboard(request: Request):
+    def dashboard(request: Request):
+        # Синхронный роут (не async): FastAPI выполняет его в пуле потоков,
+        # поэтому долгий/заблокированный запрос MySQL не останавливает
+        # обработку остальных страниц (раньше «вис» весь event loop).
         ctx = base_ctx(request, page="dashboard")
         worker = get_worker()
         mail = get_mail_logger()
+        t0 = time.perf_counter()
         try:
             with db_conn() as conn:
+                t_counts = time.perf_counter()
                 counts = {}
                 for key, table in (("msk", "tch2200_msk_id"),
                                    ("measurements", "tch2200_measurement_data"),
@@ -228,6 +290,10 @@ def create_app(config: dict) -> FastAPI:
                     counts[key] = (cur.fetchone() or [0])[0]
                     cur.close()
                 ctx["counts"] = counts
+                logger.info(f"Обзор: COUNT(*) за {(time.perf_counter() - t_counts) * 1000:.0f} мс "
+                            f"(МСК {counts['msk']}, измерений {counts['measurements']}, "
+                            f"запусков {counts['runs']})")
+                t_lists = time.perf_counter()
                 ctx["recent_msk"] = query(
                     "SELECT ID, MSK_NAME, Create_Date, Count, SPC_NAME, REF_F, POWER "
                     "FROM tch2200_msk_id ORDER BY ID DESC LIMIT 12", conn=conn)
@@ -236,12 +302,18 @@ def create_app(config: dict) -> FastAPI:
                             "FROM sync_log ORDER BY ID DESC LIMIT 12")
                 ctx["recent_log"] = _rows(cur)
                 cur.close()
+                logger.info(f"Обзор: последние МСК/события за "
+                            f"{(time.perf_counter() - t_lists) * 1000:.0f} мс")
             ctx["db_ok"] = True
         except MySQLError as e:
             ctx["db_ok"] = False
             ctx["error"] = f"Нет соединения с MySQL: {e}"
+            logger.warning(f"Обзор: ошибка БД за "
+                           f"{(time.perf_counter() - t0) * 1000:.0f} мс: {e}")
         ctx["worker"] = worker.status() if worker else {"alive": False}
         ctx["mail"] = mail.stats() if mail else {"enabled": False}
+        logger.info(f"Обзор: страница готова за {(time.perf_counter() - t0) * 1000:.0f} мс "
+                    f"(db_ok={ctx['db_ok']}, пользователь={ctx['username'] or '?'})")
         return TEMPLATES.TemplateResponse(request, "dashboard.html", ctx)
 
     @app.get("/api/status")
@@ -253,7 +325,7 @@ def create_app(config: dict) -> FastAPI:
                 "sessions": auth.active_sessions()}
 
     @app.get("/msk/{msk_id}", response_class=HTMLResponse)
-    async def msk_detail(request: Request, msk_id: int):
+    def msk_detail(request: Request, msk_id: int):
         ctx = base_ctx(request, page="dashboard")
         try:
             rows = query("SELECT * FROM tch2200_msk_id WHERE ID = %s", (msk_id,))
@@ -305,7 +377,7 @@ def create_app(config: dict) -> FastAPI:
         return " AND ".join(where), tuple(params)
 
     @app.get("/measurements", response_class=HTMLResponse)
-    async def measurements(request: Request,
+    def measurements(request: Request,
                            msk: str = "", batch: int | None = None,
                            run: int | None = None, date_from: str = "",
                            date_to: str = "", page: int = 1, per_page: int = 50):
@@ -345,7 +417,7 @@ def create_app(config: dict) -> FastAPI:
         return TEMPLATES.TemplateResponse(request, "measurements.html", ctx)
 
     @app.get("/measurements/export.csv")
-    async def measurements_export(msk: str = "", batch: int | None = None,
+    def measurements_export(msk: str = "", batch: int | None = None,
                                   run: int | None = None, date_from: str = "",
                                   date_to: str = ""):
         where, params = measurement_filters(msk or None, batch, run,
@@ -378,7 +450,7 @@ def create_app(config: dict) -> FastAPI:
 
     # ---------------------------------------------------------------- запуски
     @app.get("/runs", response_class=HTMLResponse)
-    async def runs(request: Request, msk: str = "", batch: int | None = None,
+    def runs(request: Request, msk: str = "", batch: int | None = None,
                    run: int | None = None, page: int = 1, per_page: int = 50):
         ctx = base_ctx(request, page="runs")
         page = max(1, page)
@@ -426,7 +498,7 @@ def create_app(config: dict) -> FastAPI:
 
     # ---------------------------------------------------------------- журнал
     @app.get("/log", response_class=HTMLResponse)
-    async def sync_log_page(request: Request, page: int = 1):
+    def sync_log_page(request: Request, page: int = 1):
         ctx = base_ctx(request, page="log")
         page = max(1, page)
         per_page = 100
