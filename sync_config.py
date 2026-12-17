@@ -2,9 +2,13 @@ import os
 import glob
 import sqlite3
 import logging
+import urllib.parse
 from mysql.connector import Error as MySQLError
 
 logger = logging.getLogger(__name__)
+
+#: таймаут чтения конфигурационных SQLite-баз станка (сек)
+SQLITE_TIMEOUT = 3.0
 
 
 def quote_ident(name):
@@ -14,6 +18,23 @@ def quote_ident(name):
     экранирование защищает от спецсимволов при будущих изменениях схем.
     """
     return '`' + str(name).replace('`', '``') + '`'
+
+
+def _values_equal(a, b) -> bool:
+    """Сравнение значений SQLite и MySQL с учётом типов.
+
+    str(2) != str(2.0) ('2' vs '2.0'), поэтому сравнение строковых
+    представлений порождало ложные расхождения и spurious-UPDATE всех
+    таких строк в каждом цикле — постоянные блокировки записи
+    конфиг-таблиц MyISAM, мешающие веб-SELECT'ам. None сравнивается
+    только с None; числа — численно; прочее — по строкам.
+    """
+    if a is None or b is None:
+        return a is None and b is None
+    try:
+        return float(a) == float(b)
+    except (TypeError, ValueError):
+        return str(a) == str(b)
 
 
 def create_config_tables(mysql_conn, machine_serial):
@@ -99,12 +120,19 @@ def create_config_tables(mysql_conn, machine_serial):
         cursor.close()
 
 def get_sqlite_connection(db_path):
-    """Подключается к SQLite базе по указанному пути."""
+    """Подключается к SQLite базе read-only с коротким таймаутом.
+
+    Конфигурационные базы станка читаются каждый цикл синхронизации:
+    режим read-only не берёт блокировок записи и не тормозит ПО станка,
+    а короткий таймаут не подвешивает цикл на занятом файле.
+    """
     if not os.path.isfile(db_path):
         logger.warning(f"Файл SQLite не найден: {db_path}")
         return None
     try:
-        conn = sqlite3.connect(db_path)
+        path_uri = urllib.parse.quote(os.path.abspath(db_path).replace("\\", "/"))
+        conn = sqlite3.connect(f"file:{path_uri}?mode=ro", uri=True,
+                               timeout=SQLITE_TIMEOUT)
         conn.row_factory = sqlite3.Row
         return conn
     except sqlite3.Error as e:
@@ -167,13 +195,9 @@ def sync_table_full(mysql_conn, sqlite_conn, table_name, machine_serial, columns
             mysql_row = mysql_data[id_]
             need_update = False
             for col in columns:
-                # Преобразование типов: SQLite может возвращать int/float/str, MySQL - аналогично
-                # Для надёжности сравниваем строковые представления или приводим к одному типу
-                # Учитываем None (NULL)
-                val_sqlite = sqlite_row[col]
-                val_mysql = mysql_row[col]
-                # Приведение к строке для сравнения (можно улучшить при необходимости)
-                if str(val_sqlite) != str(val_mysql):
+                # Сравнение с учётом типов (см. _values_equal): раньше
+                # str(2) != str(2.0) порождало ложные UPDATE каждый цикл
+                if not _values_equal(sqlite_row[col], mysql_row[col]):
                     need_update = True
                     break
             if need_update:

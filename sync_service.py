@@ -42,6 +42,17 @@ from sqlite_cleanup import cleanup_sqlite, cleanup_details
 logger = logging.getLogger(__name__)
 
 
+def new_records_count(global_stats: dict) -> int:
+    """Число новых записей цикла: skipped_files — это кэш (уже
+    перенесённые ранее файлы), а не новые данные."""
+    return sum(v for k, v in global_stats.items() if k != "skipped_files")
+
+
+def visible_stats(global_stats: dict) -> dict:
+    """Статистика без служебного skipped_files — для /api/status и письма."""
+    return {k: v for k, v in global_stats.items() if v and k != "skipped_files"}
+
+
 class SyncWorker(threading.Thread):
     """Поток периодической синхронизации SQLite -> MySQL."""
 
@@ -246,7 +257,12 @@ class SyncWorker(threading.Thread):
         # очистка могла обновить сигнатуры файлов / удалить каталоги
         save_file_state(self.state_file, file_state)
 
-        total_added = sum(global_stats.values())
+        # skipped_files — уже перенесённые ранее файлы (кэш), а не новые
+        # записи: раньше total_added учитывал их, и после первого успешного
+        # цикла КАЖДЫЙ цикл порождал запись sync_log, письмо «новые данные»
+        # и не-нулевой last_stats — постоянная запись в MyISAM-таблицу,
+        # лишние блокировки и спам (~1440 записей sync_log в сутки)
+        total_added = new_records_count(global_stats)
         duration = time.monotonic() - started
         finish_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -257,7 +273,8 @@ class SyncWorker(threading.Thread):
                     f"  {msk}: измерений {data.get('measurements', 0)}, "
                     f"резонаторов {data.get('item_run', 0)}")
             summary = ("Добавлено: " + ", ".join(
-                f"{k}: {v}" for k, v in global_stats.items() if v))
+                f"{k}: {v}" for k, v in global_stats.items()
+                if v and k != "skipped_files"))
             text = summary + "\n" + "\n".join(table_lines)
             logger.info(text)
             log_sync(self.mysql_conn, self.settings["_options_id"],
@@ -269,7 +286,7 @@ class SyncWorker(threading.Thread):
         with self.status_lock:
             self.last_finish = finish_str
             self.last_duration = duration
-            self.last_stats = {k: v for k, v in global_stats.items() if v}
+            self.last_stats = visible_stats(global_stats)
             self._scan_in_progress = False
             self.scan_count += 1
             self.total_measurements += global_stats.get("measurements", 0)
@@ -348,12 +365,24 @@ class SyncWorker(threading.Thread):
             with self.status_lock:
                 self.last_error = "Нет соединения с MySQL"
             return
-        create_mysql_tables_if_not_exist(self.mysql_conn)
+        create_mysql_tables_if_not_exist(
+            self.mysql_conn,
+            migrate_pk=get_bool(self.config, "migrate_measurement_pk", False))
         create_config_tables(self.mysql_conn, self.config["serial"])
         if not self._setup():
             with self.status_lock:
                 self.last_error = "Не удалось загрузить настройки из БД"
             return
+        # Интервал синхронизации берём из настроек БД (как консольная
+        # версия To_msql.main), а не из settings.cfg: ключа Time в cfg нет,
+        # и воркер сканировал бы не с тем интервалом, что задан в
+        # program_options_service (например в 5 раз чаще при Time=300)
+        try:
+            poll = int(str(self.settings.get("Time", "") or "").strip())
+            if poll >= 5:
+                self.poll_seconds = min(3600, poll)
+        except (TypeError, ValueError):
+            pass
         logger.info(f"Старт синхронизации: каталог {self.settings['RunFileDirectory']}, "
                     f"интервал {self.poll_seconds} с")
         if mail is not None:
@@ -364,14 +393,19 @@ class SyncWorker(threading.Thread):
                       f"IP: {self.settings['_ip']}")
 
         while not self._stop_event.is_set():
+            # Сигнал «запустить сейчас» гасим ДО цикла: раньше clear() ПОСЛЕ
+            # wait() мог стереть ручной запуск, случившийся в момент
+            # пробуждения, — и запрос терялся до следующего интервала.
+            # Теперь сигнал, пришедший во время цикла, разбудит wait()
+            # сразу после него и приведёт к новому циклу (INSERT IGNORE —
+            # идемпотентно, лишний цикл безопасен).
+            self._run_now.clear()
             self._cycle()
             # ожидание: интервал либо сигнал «остановиться/запустить сейчас»
             self._next_scan_at = time.time() + self.poll_seconds
-            wake = self._run_now.wait(self.poll_seconds)
-            self._run_now.clear()
+            self._run_now.wait(self.poll_seconds)
             if self._stop_event.is_set():
                 break
-            # если wake=True по trigger_now — сразу новый цикл
 
         logger.info("Синхронизация остановлена.")
         if mail is not None:
