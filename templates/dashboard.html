@@ -17,15 +17,15 @@
 
 <div class="cards">
   <div class="card">
-    <div class="card-value">{{ counts.msk if counts else "—" }}</div>
+    <div class="card-value" id="stat-msk" title="Загружается…">…</div>
     <div class="card-label">МСК (партий)</div>
   </div>
   <div class="card">
-    <div class="card-value">{{ counts.measurements if counts else "—" }}</div>
+    <div class="card-value" id="stat-measurements" title="Загружается…">…</div>
     <div class="card-label">Измерений</div>
   </div>
   <div class="card">
-    <div class="card-value">{{ counts.runs if counts else "—" }}</div>
+    <div class="card-value" id="stat-runs" title="Загружается…">…</div>
     <div class="card-label">Запусков</div>
   </div>
   <div class="card card-sync">
@@ -106,6 +106,26 @@
 {% endblock %}
 {% block scripts %}
 <script>
+// Счётчики «Обзора» загружаются асинхронно после отрисовки страницы:
+// пока значения не получены, видны «…»; при ошибке — «—».
+async function loadStats() {
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  try {
+    const r = await fetch('/api/stats');
+    const s = await r.json();
+    if (r.ok && s.ok) {
+      set('stat-msk', s.msk);
+      set('stat-measurements', s.measurements);
+      set('stat-runs', s.runs);
+    } else {
+      set('stat-msk', '—'); set('stat-measurements', '—'); set('stat-runs', '—');
+    }
+  } catch (e) {
+    set('stat-msk', '—'); set('stat-measurements', '—'); set('stat-runs', '—');
+  }
+}
+loadStats();
+
 async function refreshStatus() {
   try {
     const r = await fetch('/api/status');

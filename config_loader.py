@@ -22,6 +22,7 @@ DEFAULT_CONFIG = {
     'web_port': '8000',
     'web_db_connect_timeout': '10',  # сек. ожидания подключения к MySQL
     'web_lock_wait_timeout': '10',   # сек. ожидания блокировок таблиц в запросах
+    'web_stats_timeout': '30',       # сек. лимит COUNT(*) «Обзора» (/api/stats, ~14 с)
     # --- Почтовый лог (P_Mail_Server_console) ---
     'mail_enabled': '1',
     'mail_host': '127.0.0.1',   # SMTP-сервер P_Mail_Server_console
