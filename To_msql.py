@@ -22,6 +22,10 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 1000
 PROGRESS_BAR_LENGTH = 20
 
+# Кэш известных колонок tch2200_measurement_data (заполняется в
+# ensure_measurement_columns после первого SHOW COLUMNS).
+_measurement_columns_cache = None
+
 # Таймаут ожидания блокировки SQLite при чтении файлов станка (сек).
 # Переопределяется из settings.cfg (sqlite_timeout) в main().
 SQLITE_TIMEOUT = 3.0
@@ -81,6 +85,68 @@ def open_sqlite_readonly(db_path):
 def column_exists(cursor, table, column):
     cursor.execute(f"SHOW COLUMNS FROM {table} LIKE %s", (column,))
     return cursor.fetchone() is not None
+
+
+def quote_ident(name):
+    """Экранирует имя колонки/таблицы для MySQL (бэктики).
+
+    Имена колонок в item.*.db приходят со станции и могут содержать дефисы
+    (например, «C0-0», «C0-0_UNIT» после смены прошивки). Без экранирования
+    MariaDB разбирает «C0-0» как выражение «C0 минус 0» и запрос падает
+    с синтаксической ошибкой 1064.
+    """
+    return '`' + str(name).replace('`', '``') + '`'
+
+
+def guess_column_type(value):
+    """Подбирает MySQL-тип для значения, пришедшего из SQLite-колонки."""
+    if isinstance(value, bool):
+        return 'TINYINT(1)'
+    if isinstance(value, int):
+        return 'BIGINT'
+    if isinstance(value, float):
+        return 'DOUBLE'
+    return 'TEXT'
+
+
+def ensure_measurement_columns(mysql_conn, columns):
+    """Добавляет недостающие колонки в tch2200_measurement_data.
+
+    item.*.db разных версий ПО станции имеют разный набор колонок
+    (например, новые «C0-0», «C0-0_UNIT», «C0-0_STATUS»). Чтобы данные
+    не терялись, недостающие колонки создаются автоматически по типу
+    первого встреченного значения. Список известных колонок кэшируется,
+    чтобы не делать SHOW COLUMNS на каждый пакет вставки.
+    """
+    global _measurement_columns_cache
+    if _measurement_columns_cache is None:
+        cursor = mysql_conn.cursor()
+        try:
+            cursor.execute("SHOW COLUMNS FROM tch2200_measurement_data")
+            _measurement_columns_cache = {row[0] for row in cursor.fetchall()}
+        finally:
+            cursor.close()
+
+    missing = [(col, val) for col, val in columns
+               if col not in _measurement_columns_cache]
+    if not missing:
+        return
+
+    cursor = mysql_conn.cursor()
+    try:
+        for col, sample_value in missing:
+            cursor.execute(
+                f"ALTER TABLE tch2200_measurement_data ADD COLUMN {quote_ident(col)} "
+                f"{guess_column_type(sample_value)}")
+            logger.info(f"Добавлена колонка {col} в tch2200_measurement_data")
+            _measurement_columns_cache.add(col)
+        mysql_conn.commit()
+    except MySQLError as e:
+        mysql_conn.rollback()
+        logger.error(f"Не удалось добавить колонки в tch2200_measurement_data: {e}")
+        raise
+    finally:
+        cursor.close()
 
 
 def create_mysql_tables_if_not_exist(mysql_conn):
@@ -236,7 +302,8 @@ def create_mysql_tables_if_not_exist(mysql_conn):
         }
         for col_name, col_type in new_columns.items():
             if not column_exists(cursor, 'tch2200_measurement_data', col_name):
-                cursor.execute(f"ALTER TABLE tch2200_measurement_data ADD COLUMN {col_name} {col_type}")
+                cursor.execute(
+                    f"ALTER TABLE tch2200_measurement_data ADD COLUMN {quote_ident(col_name)} {col_type}")
                 logger.info(f"Добавлена колонка {col_name} в tch2200_measurement_data")
 
         mysql_conn.commit()
@@ -377,7 +444,7 @@ def insert_item_runs_batch(mysql_conn, item_runs, msk_stats):
                'State', 'ToleranceId', 'Tolerance', 'FileName', 'ReferenceFrequency', 'Mode',
                'ReferenceCL', 'Power', 'Resistance', 'ActiveNetwork', 'PL']
     placeholders = ', '.join(['%s'] * len(columns))
-    columns_str = ', '.join(columns)
+    columns_str = ', '.join(quote_ident(col) for col in columns)
     sql = f"INSERT IGNORE INTO tch2200_item_run ({columns_str}) VALUES ({placeholders})"
     values = [[run.get(col) for col in columns] for run in item_runs]
     cursor = mysql_conn.cursor()
@@ -392,12 +459,20 @@ def insert_item_runs_batch(mysql_conn, item_runs, msk_stats):
 
 
 def insert_measurements_batch(mysql_conn, measurements, msk_stats):
-    """Вставляет измерения пакетно (без commit — коммит один на каталог)."""
+    """Вставляет измерения пакетно (без commit — коммит один на каталог).
+
+    Имена колонок экранируются бэктиками: в item.*.db встречаются имена с
+    дефисами (C0-0, C0-0_UNIT...), без экранирования — ошибка 1064.
+    Недостающие в MySQL колонки (новые схемы станции) добавляются заранее.
+    """
     if not measurements:
         return 0
     columns = list(measurements[0].keys())
+    ensure_measurement_columns(
+        mysql_conn,
+        [(col, measurements[0][col]) for col in columns])
     placeholders = ', '.join(['%s'] * len(columns))
-    columns_str = ', '.join(columns)
+    columns_str = ', '.join(quote_ident(col) for col in columns)
     sql = f"INSERT IGNORE INTO tch2200_measurement_data ({columns_str}) VALUES ({placeholders})"
     cursor = mysql_conn.cursor()
     values = [tuple(m[col] for col in columns) for m in measurements]

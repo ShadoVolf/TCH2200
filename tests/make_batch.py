@@ -29,7 +29,10 @@ CREATE TABLE Measurement (
     RR REAL, RR_STATUS TEXT, RL REAL, RL_STATUS TEXT,
     C0 REAL, C0_STATUS TEXT, C1 REAL, C1_STATUS TEXT,
     Q REAL, Q_STATUS TEXT, L REAL, L_STATUS TEXT,
-    Mode TEXT, PL TEXT
+    Mode TEXT, PL TEXT,
+    "C0-0" REAL, "C0-0_UNIT" TEXT, "C0-0_STATUS" TEXT,
+    "C0-1" REAL, "C0-1_UNIT" TEXT, "C0-1_STATUS" TEXT,
+    "C0C1" REAL, "C0C1_UNIT" TEXT, "C0C1_STATUS" TEXT
 )
 """
 
@@ -64,11 +67,15 @@ def make_batch_dir(root: Path, number: int = 1, date: str = "2026_01_05",
          3, "tp-1", "Профиль 1", "Pallet-01"))
     for i in range(3):
         conn.execute(
-            "INSERT INTO Measurement (RunId, TimeStamp, Temperature, FR, FR_STATUS, "
-            "FL, FL_STATUS, RR, RL, C0, C1, Q, L) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            'INSERT INTO Measurement (RunId, TimeStamp, Temperature, FR, FR_STATUS, '
+            'FL, FL_STATUS, RR, RL, C0, C1, Q, L, "C0-0", "C0-0_UNIT", '
+            '"C0-0_STATUS", "C0-1", "C0-1_UNIT", "C0-1_STATUS", "C0C1", '
+            '"C0C1_UNIT", "C0C1_STATUS") '
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (1, f"2026-01-05 10:0{i}:00", 25.0 + i, 4_999_900 + i, "OK",
-             4_999_800 + i, "OK", 100.0, 90.0, 1.5e-12, 2.0e-12, 50000, 0.01))
+             4_999_800 + i, "OK", 100.0, 90.0, 1.5e-12, 2.0e-12, 50000, 0.01,
+             1.0e-12 + i, "pF", "OK", 1.1e-12 + i, "pF", "OK",
+             2.2e-12 + i, "pF", "OK"))
     conn.commit()
     conn.close()
     return d

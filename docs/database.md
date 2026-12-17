@@ -19,6 +19,15 @@
 | `ItemRun` | Id (PK), BatchUid, StartDate, StopDate, Duration, State, ToleranceId, Tolerance, FileName, ReferenceFrequency, Mode, ReferenceCL, Power, Resistance, ActiveNetwork, PL, Position, ThermalProfileId, ThermalProfileName, PalletName |
 | `Measurement` | Id (PK), RunId (→ItemRun.Id), **TimeStamp** («ГГГГ-ММ-ДД ЧЧ:ММ:СС»), Temperature, TemperatureSetPoint, SoakTime, Status, Tolerance, ActualFR, ActualFL, FR, FR_STATUS, FL, FL_STATUS, RR, RL, C0, C1, Q, L, Mode, PL |
 
+Схема `Measurement` зависит от версии ПО станции: новая прошивка пишет
+дополнительные колонки с дефисами в именах — `C0-0`, `C0-0_UNIT`,
+`C0-0_STATUS`, `C0-1`, `C0-1_UNIT`, `C0C1_UNIT` и т.п. Синхронизация
+переносит их как есть: имена экранируются бэктиками
+(`To_msql.quote_ident`, без этого MariaDB выдаёт синтаксическую ошибку
+1064), а недостающие колонки в `tch2200_measurement_data` добавляются
+автоматически (`To_msql.ensure_measurement_columns`) по типу первого
+значения (DOUBLE/BIGINT/TEXT/TINYINT).
+
 `TimeStamp`, `StartDate`, `StopDate` — текстовые метки времени; очистка
 парсит форматы `YYYY-MM-DD HH:MM:SS[.доли]`, ISO с «T», `ДД.ММ.ГГГГ ЧЧ:ММ`,
 `ГГГГ.ММ.ДД ЧЧ:ММ:СС` (`sqlite_cleanup.TIMESTAMP_FORMATS`).

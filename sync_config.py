@@ -6,6 +6,16 @@ from mysql.connector import Error as MySQLError
 
 logger = logging.getLogger(__name__)
 
+
+def quote_ident(name):
+    """Экранирует имя колонки/таблицы для MySQL (бэктики).
+
+    Имена колонок конфигурации задаются в коде и безопасны, но единообразное
+    экранирование защищает от спецсимволов при будущих изменениях схем.
+    """
+    return '`' + str(name).replace('`', '``') + '`'
+
+
 def create_config_tables(mysql_conn, machine_serial):
     """Создаёт таблицы конфигурации в MySQL, если они ещё не существуют.
        Все поля Id сделаны VARCHAR(50) для совместимости с текстовыми идентификаторами из SQLite."""
@@ -109,7 +119,8 @@ def sync_table_full(mysql_conn, sqlite_conn, table_name, machine_serial, columns
     # Чтение данных из SQLite
     try:
         sqlite_cursor = sqlite_conn.cursor()
-        sqlite_cursor.execute(f"SELECT Id, {', '.join(columns)} FROM {table_name}")
+        sqlite_cursor.execute(
+            f"SELECT {quote_ident('Id')}, {', '.join(quote_ident(c) for c in columns)} FROM {quote_ident(table_name)}")
         sqlite_rows = sqlite_cursor.fetchall()
         sqlite_data = {str(row['Id']): dict(row) for row in sqlite_rows}  # ключ - строковый Id
     except sqlite3.OperationalError as e:
@@ -121,7 +132,8 @@ def sync_table_full(mysql_conn, sqlite_conn, table_name, machine_serial, columns
     mysql_cursor = mysql_conn.cursor(dictionary=True)
     try:
         mysql_cursor.execute(
-            f"SELECT Id, {', '.join(columns)} FROM tch2200_{table_name} WHERE machine_serial = %s",
+            f"SELECT {quote_ident('Id')}, {', '.join(quote_ident(c) for c in columns)} "
+            f"FROM tch2200_{table_name} WHERE machine_serial = %s",
             (machine_serial,)
         )
         mysql_rows = mysql_cursor.fetchall()
@@ -184,7 +196,8 @@ def sync_table_full(mysql_conn, sqlite_conn, table_name, machine_serial, columns
         # Вставка
         if insert_rows:
             placeholders = ', '.join(['%s'] * (len(columns) + 2))
-            columns_str = 'machine_serial, Id, ' + ', '.join(columns)
+            columns_str = quote_ident('machine_serial') + ', ' + quote_ident('Id') + ', ' \
+                + ', '.join(quote_ident(c) for c in columns)
             insert_sql = f"INSERT INTO tch2200_{table_name} ({columns_str}) VALUES ({placeholders})"
             mysql_cursor = mysql_conn.cursor()
             mysql_cursor.executemany(insert_sql, insert_rows)
@@ -193,7 +206,7 @@ def sync_table_full(mysql_conn, sqlite_conn, table_name, machine_serial, columns
 
         # Обновление
         if update_rows:
-            set_clause = ', '.join([f"{col} = %s" for col in columns])
+            set_clause = ', '.join(f"{quote_ident(col)} = %s" for col in columns)
             update_sql = f"UPDATE tch2200_{table_name} SET {set_clause} WHERE machine_serial = %s AND Id = %s"
             mysql_cursor = mysql_conn.cursor()
             # Для каждого обновления передаём значения колонок + machine_serial + Id
