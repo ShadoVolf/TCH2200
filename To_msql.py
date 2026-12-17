@@ -116,8 +116,12 @@ def ensure_measurement_columns(mysql_conn, columns):
     item.*.db разных версий ПО станции имеют разный набор колонок
     (например, новые «C0-0», «C0-0_UNIT», «C0-0_STATUS»). Чтобы данные
     не терялись, недостающие колонки создаются автоматически по типу
-    первого встреченного значения. Список известных колонок кэшируется,
-    чтобы не делать SHOW COLUMNS на каждый пакет вставки.
+    значения (тип берётся по первому не-None значению батча, а не по
+    первому попавшемуся — раньше None давал TEXT для числовой колонки).
+    Список известных колонок кэшируется, чтобы не делать SHOW COLUMNS
+    на каждый пакет вставки; при ошибке ALTER кэш сбрасывается —
+    следующий пакет перечитает схему (колонку мог добавить другой
+    процесс), иначе каталог падал бы каждый цикл до перезапуска.
     """
     global _measurement_columns_cache
     if _measurement_columns_cache is None:
@@ -143,6 +147,9 @@ def ensure_measurement_columns(mysql_conn, columns):
             _measurement_columns_cache.add(col)
         mysql_conn.commit()
     except MySQLError as e:
+        # кэш мог разойтись с реальной схемой (ALTER другим процессом и
+        # т.п.) — сбрасываем: следующий пакет сделает SHOW COLUMNS заново
+        _measurement_columns_cache = None
         mysql_conn.rollback()
         logger.error(f"Не удалось добавить колонки в tch2200_measurement_data: {e}")
         raise
@@ -150,7 +157,23 @@ def ensure_measurement_columns(mysql_conn, columns):
         cursor.close()
 
 
-def create_mysql_tables_if_not_exist(mysql_conn):
+def _measurement_pk_has_serial(cursor):
+    """Содержит ли PRIMARY KEY tch2200_measurement_data колонку serial.
+
+    Без serial в PK два измерения разных позиций одного запуска,
+    попавшие в одну и ту же секунду, неразличимы — второе значение
+    молча съедается INSERT IGNORE.
+    """
+    try:
+        cursor.execute(
+            "SHOW KEYS FROM tch2200_measurement_data WHERE Key_name = 'PRIMARY'")
+        return any(row[4] == 'serial' for row in cursor.fetchall())
+    except MySQLError:
+        # схему проверить не удалось — миграцию не запускаем
+        return True
+
+
+def create_mysql_tables_if_not_exist(mysql_conn, migrate_pk=False):
     cursor = mysql_conn.cursor()
     try:
         cursor.execute("""
@@ -243,7 +266,7 @@ def create_mysql_tables_if_not_exist(mysql_conn):
                         PalletName VARCHAR(255),
                         FileName VARCHAR(255),
                         ReferenceFrequency DOUBLE,
-                        PRIMARY KEY (msk_name, batch_id, RunId, TimeStamp)
+                        PRIMARY KEY (msk_name, batch_id, RunId, TimeStamp, serial)
                     ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
                 """)
         if not column_exists(cursor, 'tch2200_measurement_data', 'msk_id'):
@@ -307,6 +330,20 @@ def create_mysql_tables_if_not_exist(mysql_conn):
                     f"ALTER TABLE tch2200_measurement_data ADD COLUMN {quote_ident(col_name)} {col_type}")
                 logger.info(f"Добавлена колонка {col_name} в tch2200_measurement_data")
 
+        # PK с serial: измерения разных позиций одного запуска, попавшие в
+        # одну и ту же секунду, различаются только serial — без него в PK
+        # второе значение молча съедалось INSERT IGNORE. Перестройка PK
+        # копирует большую таблицу MyISAM целиком (читатели блокируются на
+        # минуты), поэтому для существующих таблиц выполняется ТОЛЬКО при
+        # явном migrate_measurement_pk=1 в settings.cfg (в окно без
+        # читателей); новые таблицы получают правильный PK сразу в DDL.
+        if migrate_pk and not _measurement_pk_has_serial(cursor):
+            cursor.execute(
+                "ALTER TABLE tch2200_measurement_data "
+                "DROP PRIMARY KEY, ADD PRIMARY KEY "
+                "(msk_name, batch_id, RunId, TimeStamp, serial)")
+            logger.info("PK tch2200_measurement_data расширен колонкой serial")
+
         mysql_conn.commit()
         logger.info("Таблицы MySQL проверены/созданы.")
     except MySQLError as e:
@@ -324,18 +361,28 @@ def parse_dirname(dirname):
 
 
 def get_batch_info(db_path):
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT Uid, FileName, ReferenceFrequency, Power, ReferenceCL, Resistance
-        FROM Batch
-    """)
-    row = cursor.fetchone()
-    conn.close()
-    if row:
-        return dict(row)
-    return None
+    """Читает параметры партии из batch.*.config.db (read-only, с таймаутом).
+
+    Файл открывается read-only с коротким таймаутом: занятый ПО станка
+    конфиг не блокирует цикл синхронизации. При ошибке возвращает None —
+    каталог будет повторён в следующем цикле.
+    """
+    conn = None
+    try:
+        conn = open_sqlite_readonly(db_path)
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT Uid, FileName, ReferenceFrequency, Power, ReferenceCL, Resistance
+            FROM Batch
+        """)
+        row = cursor.fetchone()
+        return dict(row) if row else None
+    except sqlite3.Error as e:
+        logger.warning(f"Файл {db_path} не прочитан ({e}) — повтор в следующем цикле")
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def count_item_files(dir_path):
@@ -344,15 +391,14 @@ def count_item_files(dir_path):
 
 def get_or_create_msk_id(mysql_conn, msk_name, create_date, batch_id, msk_data, stats):
     cursor = mysql_conn.cursor()
-    cursor.execute(
-        "SELECT ID FROM tch2200_msk_id WHERE MSK_NAME = %s AND Create_Date = %s AND Batch_ID = %s",
-        (msk_name, create_date, batch_id)
-    )
-    row = cursor.fetchone()
-    if row:
-        cursor.close()
-        return row[0]
-    else:
+    try:
+        cursor.execute(
+            "SELECT ID FROM tch2200_msk_id WHERE MSK_NAME = %s AND Create_Date = %s AND Batch_ID = %s",
+            (msk_name, create_date, batch_id)
+        )
+        row = cursor.fetchone()
+        if row:
+            return row[0]
         cursor.execute("""
             INSERT INTO tch2200_msk_id
             (MSK_NAME, Create_Date, Count, SPC_NAME, REF_F, POWER, POWER_R, REF_CL, Batch_ID)
@@ -364,9 +410,10 @@ def get_or_create_msk_id(mysql_conn, msk_name, create_date, batch_id, msk_data, 
         ))
         mysql_conn.commit()
         msk_id = cursor.lastrowid
-        cursor.close()
-        stats['msk_id_inserted'] += 1
+        stats['msk_id_inserted'] = stats.get('msk_id_inserted', 0) + 1
         return msk_id
+    finally:
+        cursor.close()
 
 
 def collect_item_runs_and_measurements(item_path, batch_uid, batch_id, msk_name, msk_id):
@@ -459,24 +506,53 @@ def insert_item_runs_batch(mysql_conn, item_runs, msk_stats):
     return inserted
 
 
+def _union_columns(measurements):
+    """Объединённый список колонок всех измерений батча (порядок сохраняется).
+
+    item.*.db разных версий ПО станции имеют разные наборы колонок;
+    колонки только первого измерения приводили к KeyError (каталог падал
+    каждый цикл) либо к тихой потере значений остальных файлов.
+    """
+    columns = []
+    for m in measurements:
+        for col in m.keys():
+            if col not in columns:
+                columns.append(col)
+    return columns
+
+
+def _column_samples(measurements, columns):
+    """Первое не-None значение каждой колонки (для выбора типа ALTER)."""
+    samples = {}
+    for m in measurements:
+        for col in columns:
+            if col not in samples and m.get(col) is not None:
+                samples[col] = m[col]
+    return samples
+
+
 def insert_measurements_batch(mysql_conn, measurements, msk_stats):
     """Вставляет измерения пакетно (без commit — коммит один на каталог).
 
-    Имена колонок экранируются бэктиками: в item.*.db встречаются имена с
-    дефисами (C0-0, C0-0_UNIT...), без экранирования — ошибка 1064.
-    Недостающие в MySQL колонки (новые схемы станции) добавляются заранее.
+    Колонки объединяются по ВСЕМ измерениям батча (см. _union_columns):
+    item-файлы разных версий ПО станции в одной партии имеют разные
+    наборы колонок. Имена экранируются бэктиками: в item.*.db встречаются
+    имена с дефисами (C0-0, C0-0_UNIT...), без экранирования — ошибка
+    1064. Недостающие в MySQL колонки (новые схемы станции) добавляются
+    заранее; тип — по первому не-None значению батча (см. _column_samples).
     """
     if not measurements:
         return 0
-    columns = list(measurements[0].keys())
+    columns = _union_columns(measurements)
+    samples = _column_samples(measurements, columns)
     ensure_measurement_columns(
         mysql_conn,
-        [(col, measurements[0][col]) for col in columns])
+        [(col, samples.get(col)) for col in columns])
     placeholders = ', '.join(['%s'] * len(columns))
     columns_str = ', '.join(quote_ident(col) for col in columns)
     sql = f"INSERT IGNORE INTO tch2200_measurement_data ({columns_str}) VALUES ({placeholders})"
     cursor = mysql_conn.cursor()
-    values = [tuple(m[col] for col in columns) for m in measurements]
+    values = [tuple(m.get(col) for col in columns) for m in measurements]
     cursor.executemany(sql, values)
     inserted = cursor.rowcount
     cursor.close()
@@ -494,6 +570,21 @@ def file_exists(mysql_conn, name, program_id):
     row = cursor.fetchone()
     cursor.close()
     return row[0] if row else None
+
+
+def saunders_exists(mysql_conn, file_id):
+    """Есть ли связанная запись saunders для файла (по File_ID).
+
+    Используется при восстановлении: если files уже вставлена, а
+    saunders при сбое прошлого цикла — нет, запись создаётся заново,
+    иначе file_exists навсегда маскирует пропуск.
+    """
+    cursor = mysql_conn.cursor()
+    try:
+        cursor.execute("SELECT N FROM saunders WHERE File_ID = %s", (file_id,))
+        return cursor.fetchone() is not None
+    finally:
+        cursor.close()
 
 
 def insert_file_record(mysql_conn, name, size, program_id, machine_type, chamber=None, archive=0):
@@ -532,8 +623,11 @@ def run_migration(mysql_conn, root_path, options_id, machine_id, machine_ip, fil
     если задан, каждый цикл перечитываются только новые/изменённые
     item.*.db, что устраняет рост задержек записи с ростом объёма данных.
 
-    Ошибка в одном каталоге не прерывает скан: каталог пропускается,
-    при обрыве MySQL выполняется переподключение и повтор каталога.
+    Статистика каталога вливается в общую ТОЛЬКО после его успешного
+    завершения: при обрыве MySQL и повторе каталога числа больше не
+    задваиваются. Ошибка в одном каталоге не прерывает скан: каталог
+    пропускается, при обрыве MySQL выполняется переподключение и повтор
+    каталога.
     """
     global_stats = {'msk_id_inserted': 0, 'files_inserted': 0, 'saunders_inserted': 0,
                     'skipped_files': 0}
@@ -549,11 +643,13 @@ def run_migration(mysql_conn, root_path, options_id, machine_id, machine_ip, fil
             continue
 
         try:
-            _process_msk_directory(mysql_conn, dir_path, item, options_id,
-                                   machine_id, machine_ip, global_stats,
-                                   msk_stats, file_state)
+            dir_global, dir_msk = _process_msk_directory(
+                mysql_conn, dir_path, item, options_id,
+                machine_id, machine_ip, file_state)
         except MySQLError as e:
-            # обрыв соединения посреди каталога: переподключение и повтор
+            # обрыв соединения посреди каталога: переподключение и повтор;
+            # статистика прерванной попытки отбрасывается — успешный
+            # повтор посчитает её заново (двойной учёт устранён)
             logger.warning(f"Ошибка MySQL в каталоге {item}: {e}; переподключение...")
             try:
                 mysql_conn.rollback()
@@ -561,9 +657,9 @@ def run_migration(mysql_conn, root_path, options_id, machine_id, machine_ip, fil
             except Exception:  # noqa: BLE001
                 logger.error("Не удалось переподключиться, цикл прерван")
                 raise
-            _process_msk_directory(mysql_conn, dir_path, item, options_id,
-                                   machine_id, machine_ip, global_stats,
-                                   msk_stats, file_state)
+            dir_global, dir_msk = _process_msk_directory(
+                mysql_conn, dir_path, item, options_id,
+                machine_id, machine_ip, file_state)
         except Exception as e:  # noqa: BLE001
             # прочие ошибки каталога не должны останавливать весь скан
             logger.error(f"Ошибка обработки каталога {item}: {e}")
@@ -571,27 +667,53 @@ def run_migration(mysql_conn, root_path, options_id, machine_id, machine_ip, fil
                 mysql_conn.rollback()
             except Exception:  # noqa: BLE001
                 pass
+            continue
+
+        _merge_dir_stats(global_stats, msk_stats, dir_global, dir_msk)
 
     return global_stats, msk_stats
 
 
+def _merge_dir_stats(global_stats, msk_stats, dir_global, dir_msk):
+    """Вливает статистику успешно обработанного каталога в общую."""
+    for key, value in dir_global.items():
+        global_stats[key] = global_stats.get(key, 0) + value
+    for msk, data in dir_msk.items():
+        agg = msk_stats.setdefault(
+            msk, {'item_run': 0, 'measurements': 0, 'files': 0, 'saunders': 0})
+        for key, value in data.items():
+            agg[key] = agg.get(key, 0) + value
+
+
 def _process_msk_directory(mysql_conn, dir_path, item, options_id, machine_id,
-                           machine_ip, global_stats, msk_stats, file_state):
-    """Обрабатывает один каталог МСК (один commit на каталог)."""
+                           machine_ip, file_state):
+    """Обрабатывает один каталог МСК (один commit на каталог).
+
+    Возвращает (dir_global, dir_msk) — статистику каталога; run_migration
+    вливает её в общую только после успешного завершения. Файлы item.*.db
+    помечаются 'ok' в file_state ТОЛЬКО после успешного commit: при сбое
+    вставок файл остаётся непомеченным и перечитывается в следующем
+    цикле (INSERT IGNORE исключает дубли) — данные не теряются даже при
+    повторе каталога после переподключения MyISAM-«отката».
+    """
+    dir_global = {'msk_id_inserted': 0, 'files_inserted': 0,
+                  'saunders_inserted': 0, 'skipped_files': 0}
+    dir_msk = {}
+
     parsed = parse_dirname(item)
     if not parsed:
-        return
+        return dir_global, dir_msk
 
     number, date_str, msk_name = parsed
     batch_id = int(number)
 
     batch_file = os.path.join(dir_path, f"batch.{number}.config.db")
     if not os.path.isfile(batch_file):
-        return
+        return dir_global, dir_msk
 
     batch_info = get_batch_info(batch_file)
     if not batch_info:
-        return
+        return dir_global, dir_msk
 
     batch_uid = batch_info['Uid']
     spc_name = batch_info.get('FileName', '')
@@ -614,10 +736,12 @@ def _process_msk_directory(mysql_conn, dir_path, item, options_id, machine_id,
         'batch_id': batch_id
     }
 
-    msk_id = get_or_create_msk_id(mysql_conn, msk_name, date_str, batch_id, msk_data, global_stats)
+    msk_id = get_or_create_msk_id(mysql_conn, msk_name, date_str, batch_id,
+                                  msk_data, dir_global)
 
     all_item_runs = []
     all_measurements = []
+    synced_keys = []   # (ключ, сигнатура) — 'ok' ставится после commit
     item_files = sorted(glob.glob(os.path.join(dir_path, "item.*.db")))
 
     for item_file in item_files:
@@ -632,7 +756,7 @@ def _process_msk_directory(mysql_conn, dir_path, item, options_id, machine_id,
             key = os.path.abspath(item_file)
             prev = file_state.get(key)
             if prev and prev[:2] == sig and prev[-1] == 'ok':
-                global_stats['skipped_files'] = global_stats.get('skipped_files', 0) + 1
+                dir_global['skipped_files'] += 1
                 continue
         runs, meas, ok = collect_item_runs_and_measurements(
             item_file, batch_uid, batch_id, msk_name, msk_id)
@@ -641,18 +765,23 @@ def _process_msk_directory(mysql_conn, dir_path, item, options_id, machine_id,
         all_item_runs.extend(runs)
         all_measurements.extend(meas)
         if file_state is not None:
-            file_state[key] = list(sig) + ['ok']
+            synced_keys.append((key, sig))
 
     if not all_item_runs and not all_measurements:
-        return
+        # данных нет: файлы прочитаны полностью, вставок не было —
+        # помечаем сразу (терять нечего), каталог закончен
+        if file_state is not None:
+            for key, sig in synced_keys:
+                file_state[key] = list(sig) + ['ok']
+        return dir_global, dir_msk
 
     # Подсчёт количества измерений на RunId
     run_measurements_count = Counter(meas['RunId'] for meas in all_measurements)
 
     unique_runs = {run['RunId']: run for run in all_item_runs}.values()
     if unique_runs:
-        inserted_runs = insert_item_runs_batch(mysql_conn, list(unique_runs), msk_stats)
-        global_stats['item_run'] = global_stats.get('item_run', 0) + inserted_runs
+        inserted_runs = insert_item_runs_batch(mysql_conn, list(unique_runs), dir_msk)
+        dir_global['item_run'] = dir_global.get('item_run', 0) + inserted_runs
 
         # Создание записей в files и saunders для каждого уникального запуска
         for run in unique_runs:
@@ -663,31 +792,53 @@ def _process_msk_directory(mysql_conn, dir_path, item, options_id, machine_id,
             # Формируем имя файла: МСК_номерЗапуска.db
             name = f"{msk_name}_{run_id}.db"
             existing_file_id = file_exists(mysql_conn, name, options_id)
-            if not existing_file_id:
-                # Вставка в files
-                file_id = insert_file_record(mysql_conn, name, size, options_id, machine_id)
-                global_stats['files_inserted'] += 1
-                # Вставка в saunders с текущей датой и временем
-                current_date = datetime.datetime.now().strftime("%d.%m.%y %H:%M")
-                insert_saunders_record(mysql_conn, name, size, machine_ip, current_date, file_id)
-                global_stats['saunders_inserted'] += 1
-                # Обновление статистики по МСК
-                if msk_name not in msk_stats:
-                    msk_stats[msk_name] = {'item_run': 0, 'measurements': 0, 'files': 0, 'saunders': 0}
-                msk_stats[msk_name]['files'] = msk_stats[msk_name].get('files', 0) + 1
-                msk_stats[msk_name]['saunders'] = msk_stats[msk_name].get('saunders', 0) + 1
+            if existing_file_id:
+                # files уже есть, а связанная запись saunders могла не
+                # вставиться при сбое прошлого цикла (вставки не
+                # идемпотентны) — восстанавливаем, иначе она потеряна
+                # навсегда: file_exists маскирует пропуск
+                if not saunders_exists(mysql_conn, existing_file_id):
+                    current_date = datetime.datetime.now().strftime("%d.%m.%y %H:%M")
+                    insert_saunders_record(mysql_conn, name, size, machine_ip,
+                                           current_date, existing_file_id)
+                    dir_global['saunders_inserted'] += 1
+                    agg = dir_msk.setdefault(msk_name, {'item_run': 0, 'measurements': 0,
+                                                        'files': 0, 'saunders': 0})
+                    agg['saunders'] = agg.get('saunders', 0) + 1
+                continue
+            # Вставка в files
+            file_id = insert_file_record(mysql_conn, name, size, options_id, machine_id)
+            dir_global['files_inserted'] += 1
+            # Вставка в saunders с текущей датой и временем
+            current_date = datetime.datetime.now().strftime("%d.%m.%y %H:%M")
+            insert_saunders_record(mysql_conn, name, size, machine_ip, current_date, file_id)
+            dir_global['saunders_inserted'] += 1
+            # Обновление статистики по МСК
+            agg = dir_msk.setdefault(msk_name, {'item_run': 0, 'measurements': 0,
+                                                'files': 0, 'saunders': 0})
+            agg['files'] = agg.get('files', 0) + 1
+            agg['saunders'] = agg.get('saunders', 0) + 1
 
     if all_measurements:
         for i in range(0, len(all_measurements), BATCH_SIZE):
             batch_meas = all_measurements[i:i+BATCH_SIZE]
-            inserted_meas = insert_measurements_batch(mysql_conn, batch_meas, msk_stats)
-            global_stats['measurements'] = global_stats.get('measurements', 0) + inserted_meas
+            inserted_meas = insert_measurements_batch(mysql_conn, batch_meas, dir_msk)
+            dir_global['measurements'] = dir_global.get('measurements', 0) + inserted_meas
 
     # один commit на каталог вместо commit на каждую запись
     mysql_conn.commit()
 
+    # 'ok' ставится только после успешного commit: сбой вставок оставит
+    # файлы непомеченными — следующий цикл перенесёт их заново, данные
+    # не теряются даже при «откате» по каталогам MyISAM
+    if file_state is not None:
+        for key, sig in synced_keys:
+            file_state[key] = list(sig) + ['ok']
+    return dir_global, dir_msk
+
 
 def log_sync(mysql_conn, options_id, m_type, message, ip):
+    cursor = None
     try:
         cursor = mysql_conn.cursor()
         now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -696,9 +847,14 @@ def log_sync(mysql_conn, options_id, m_type, message, ip):
             VALUES (%s, %s, %s, %s, %s)
         """, (str(m_type), options_id, message[:250], now, ip))
         mysql_conn.commit()
-        cursor.close()
     except Exception as e:
         logger.error(f"Ошибка записи в sync_log: {e}")
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def progress_bar(duration, message="Ожидание"):
@@ -825,7 +981,8 @@ def main():
         mysql_conn.close()
         return
 
-    create_mysql_tables_if_not_exist(mysql_conn)
+    create_mysql_tables_if_not_exist(
+        mysql_conn, migrate_pk=get_bool(config, "migrate_measurement_pk", False))
     # Создание таблиц конфигурации
     create_config_tables(mysql_conn, serial)
     print("🚀 Старт сканирования")
