@@ -77,7 +77,7 @@ def _setting_int(cfg: dict, key: str, default: int) -> int:
 
 
 @contextmanager
-def db_conn():
+def db_conn(statement_timeout: int | None = None):
     """Отдельное подключение MySQL на запрос (настройки из settings.cfg).
 
     Ограничения (web_db_connect_timeout / web_lock_wait_timeout, сек) не дают
@@ -88,6 +88,10 @@ def db_conn():
     действует; дополнительно задаётся серверный лимит времени выполнения
     SELECT (MariaDB max_statement_time / MySQL max_execution_time) — он
     прерывает и «очередь за импортом».
+
+    statement_timeout задаёт лимит длительности SELECT этого соединения
+    в секундах (по умолчанию web_lock_wait_timeout, 10); используется
+    для /api/stats, где COUNT(*) большой таблицы выполняется ~14 с.
     """
     cfg = APP_CONFIG
     conn = sql_logging.wrap_connection(
@@ -96,7 +100,10 @@ def db_conn():
             database=cfg.get("database"), charset=cfg.get("charset", "cp1251"),
             connection_timeout=_setting_int(cfg, "web_db_connect_timeout", 10)))
     try:
-        lock_wait = _setting_int(cfg, "web_lock_wait_timeout", 10)
+        if statement_timeout is not None:
+            lock_wait = max(1, int(statement_timeout))
+        else:
+            lock_wait = _setting_int(cfg, "web_lock_wait_timeout", 10)
         cur = conn.cursor()
         try:
             cur.execute(f"SET SESSION lock_wait_timeout = {lock_wait}")
@@ -281,20 +288,12 @@ def create_app(config: dict) -> FastAPI:
         mail = get_mail_logger()
         t0 = time.perf_counter()
         try:
+            # Счётчики таблиц вынесены в /api/stats: страница рендерится
+            # сразу после входа, значения подгружаются асинхронно, до
+            # получения показываются «…» (SELECT COUNT(*) FROM
+            # tch2200_measurement_data на большой таблице выполняется ~14 с
+            # и раньше блокировал всю страницу).
             with db_conn() as conn:
-                t_counts = time.perf_counter()
-                counts = {}
-                for key, table in (("msk", "tch2200_msk_id"),
-                                   ("measurements", "tch2200_measurement_data"),
-                                   ("runs", "tch2200_item_run")):
-                    cur = conn.cursor()
-                    cur.execute(f"SELECT COUNT(*) FROM {table}")
-                    counts[key] = (cur.fetchone() or [0])[0]
-                    cur.close()
-                ctx["counts"] = counts
-                logger.info(f"Обзор: COUNT(*) за {(time.perf_counter() - t_counts) * 1000:.0f} мс "
-                            f"(МСК {counts['msk']}, измерений {counts['measurements']}, "
-                            f"запусков {counts['runs']})")
                 t_lists = time.perf_counter()
                 ctx["recent_msk"] = query(
                     "SELECT ID, MSK_NAME, Create_Date, Count, SPC_NAME, REF_F, POWER "
@@ -325,6 +324,41 @@ def create_app(config: dict) -> FastAPI:
         return {"worker": worker.status() if worker else {"alive": False},
                 "mail": mail.stats() if mail else {"enabled": False},
                 "sessions": auth.active_sessions()}
+
+    @app.get("/api/stats")
+    def api_stats():
+        """Счётчики таблиц для «Обзора» (загружаются после входа, асинхронно).
+
+        Вынесено из роута «/»: SELECT COUNT(*) FROM tch2200_measurement_data
+        на большой таблице выполняется ~14 с и раньше останавливал отрисовку
+        страницы после входа. Страница сразу показывает «…», значения
+        появляются после ответа этого эндпоинта. Роут синхронный (пул
+        потоков FastAPI — долгий COUNT не мешает другим страницам); лимит
+        длительности сессии — web_stats_timeout (по умолчанию 30 с).
+        """
+        t0 = time.perf_counter()
+        timeout = _setting_int(APP_CONFIG, "web_stats_timeout", 30)
+        try:
+            with db_conn(statement_timeout=timeout) as conn:
+                counts = {}
+                for key, table in (("msk", "tch2200_msk_id"),
+                                   ("measurements", "tch2200_measurement_data"),
+                                   ("runs", "tch2200_item_run")):
+                    cur = conn.cursor()
+                    cur.execute(f"SELECT COUNT(*) FROM {table}")
+                    counts[key] = (cur.fetchone() or [0])[0]
+                    cur.close()
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            logger.info(f"Обзор: счётчики за {elapsed} мс "
+                        f"(МСК {counts['msk']}, измерений {counts['measurements']}, "
+                        f"запусков {counts['runs']}, таймаут {timeout} с)")
+            return {"ok": True, "timeout_sec": timeout, "elapsed_ms": elapsed, **counts}
+        except MySQLError as e:
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            logger.warning(f"Обзор: счётчики — ошибка БД за {elapsed} мс "
+                           f"(таймаут {timeout} с): {e}")
+            return JSONResponse({"ok": False, "error": str(e), "elapsed_ms": elapsed},
+                                status_code=503)
 
     @app.get("/msk/{msk_id}", response_class=HTMLResponse)
     def msk_detail(request: Request, msk_id: int):
