@@ -47,9 +47,11 @@
 | `mail_domain` | `example.local` | домен ящиков: `app_log@<mail_domain>` и т.д. |
 | `mail_from` | `tch2200` | локальная часть отправителя: `tch2200@<mail_domain>` |
 | `mail_timeout` | `10` | таймаут SMTP, сек |
+| `mail_retry_cache` | `100` | писем, удерживаемых при сбоях SMTP (потом отброс) |
+| `mail_retry_log_seconds` | `300` | период WARNING о недоступности SMTP, сек |
 
-Внутренние параметры очереди (`max_queue=500`, `dedup_seconds=60`,
-`max_per_minute=30`) заданы в `mail_logger.MailConfig`.
+Внутренние параметры защиты от шторма (`max_queue=500`,
+`dedup_seconds=60`, `max_per_minute=30`) заданы в `mail_logger.MailConfig`.
 
 ## Авторизация (таблица пользователей MySQL)
 

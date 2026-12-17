@@ -15,9 +15,11 @@
 
 Доставка fire-and-forget: очередь ограниченного размера + фоновый поток.
 SMTP-сбои никогда не блокируют запись измерений — при недоступности
-сервера письмо теряется со счётчиком (и предупреждением в консоль).
+сервера письма удерживаются в ограниченном буфере и повторяются при
+восстановлении связи (сверх буфера — теряются со счётчиком).
 Есть защита от шторма: ограничение писем в минуту и пропуск одинаковых
-сообщений в пределах dedup_seconds.
+сообщений в пределах dedup_seconds. Служебный шум сторонних библиотек
+(mysql.connector и т.п.) почтой не пересылается.
 """
 from __future__ import annotations
 
@@ -66,6 +68,8 @@ class MailConfig:
     max_queue: int = 500       # ёмкость очереди (переполнение = отброс)
     dedup_seconds: int = 60    # пропуск одинаковых писем в пределах окна
     max_per_minute: int = 30   # защита почтового сервера от шторма
+    retry_cache: int = 100     # писем, удерживаемых при сбоях SMTP
+    retry_log_seconds: int = 300  # как часто напоминать о сбоях SMTP
 
 
 def mail_config_from_settings(config: dict) -> MailConfig:
@@ -81,6 +85,8 @@ def mail_config_from_settings(config: dict) -> MailConfig:
         domain=str(config.get("mail_domain", "example.local")).strip() or "example.local",
         mail_from=str(config.get("mail_from", "tch2200")).strip() or "tch2200",
         timeout=get_int(config, "mail_timeout", 10) or 10,
+        retry_cache=get_int(config, "mail_retry_cache", 100) or 100,
+        retry_log_seconds=get_int(config, "mail_retry_log_seconds", 300) or 300,
     )
 
 
@@ -96,11 +102,17 @@ class MailLogger:
         self._rate: deque[float] = deque()
         self._dedup: dict[str, float] = {}
         self._lock = threading.Lock()
+        # письма, не отправленные из-за сбоя SMTP: удерживаются и
+        # повторяются, когда сервер снова отвечает (ограничено retry_cache)
+        self._retry: deque[dict] = deque(maxlen=cfg.retry_cache)
+        self._smtp_down = False          # сервер недоступен (для одного WARNING)
+        self._last_smtp_error_log = 0.0  # когда последний раз писали в журнал
         # счётчики для веб-консоли
         self.sent = 0
         self.failed = 0
         self.dropped = 0
         self.deduped = 0
+        self.retried = 0
 
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -128,11 +140,13 @@ class MailLogger:
             "enabled": self.cfg.enabled,
             "host": f"{self.cfg.host}:{self.cfg.port}",
             "domain": self.cfg.domain,
-            "queued": self._queue.qsize(),
+            "queued": self._queue.qsize() + len(self._retry),
             "sent": self.sent,
             "failed": self.failed,
             "dropped": self.dropped,
             "deduped": self.deduped,
+            "pending_retry": len(self._retry),
+            "retried": self.retried,
         }
 
     # ------------------------------------------------------------- отправка
@@ -221,6 +235,30 @@ class MailLogger:
             smtp.send_message(msg)
         logger.debug(f"Почтовый лог: отправлено в {box}")
 
+    def _note_smtp_error(self, exc: Exception) -> None:
+        """Фиксирует сбой SMTP: WARNING в журнал не чаще раза в retry_log_seconds.
+
+        Без этого ограничения каждая неудачная отправка писала своё WARNING
+        в журнал — при недоступном/отвергающем AUTH сервере и потоке событий
+        журнал заполняется десятками одинаковых строк (и они же улетают
+        в почтовый лог, порождая ещё письма).
+        """
+        now = time.monotonic()
+        if self._smtp_down and now - self._last_smtp_error_log < self.cfg.retry_log_seconds:
+            return
+        self._smtp_down = True
+        self._last_smtp_error_log = now
+        logger.warning(f"Почтовый лог: SMTP-сервер {self.cfg.host}:{self.cfg.port} "
+                       f"недоступен или отвергает письма ({type(exc).__name__}: {exc}); "
+                       f"письма удерживаются и будут повторены при восстановлении "
+                       f"(не более {self.cfg.retry_cache} шт.)")
+
+    def _note_smtp_ok(self) -> None:
+        if self._smtp_down:
+            self._smtp_down = False
+            logger.info(f"Почтовый лог: SMTP-сервер {self.cfg.host}:{self.cfg.port} "
+                        f"снова доступен, доставка возобновлена")
+
     def _sender_loop(self) -> None:
         while True:
             try:
@@ -228,6 +266,9 @@ class MailLogger:
             except queue.Empty:
                 if self._stop_event.is_set():
                     return
+                # нет новых писем, но есть задержанные — периодически
+                # пробуем их вытолкнуть (сервер мог восстановиться)
+                self._drain_retry()
                 continue
             if item is None:
                 if self._stop_event.is_set():
@@ -237,11 +278,29 @@ class MailLogger:
                 msg = self._build_message(item)
                 self._smtp_send(msg, LEVEL_BOX[item["level"]])
                 self.sent += 1
+                self._note_smtp_ok()
             except Exception as e:  # noqa: BLE001
                 self.failed += 1
-                logger.warning(f"Почтовый лог: не удалось отправить письмо "
-                               f"({type(e).__name__}: {e}); событие потеряно: "
-                               f"{item['subject'][:80]}")
+                self._note_smtp_error(e)
+                # письмо не теряется: удерживаем и повторим при восстановлении
+                self._retry.append(item)
+            # сервер ответил — выталкиваем накопившиеся письма (старые вперёд)
+            self._drain_retry()
+
+    def _drain_retry(self) -> None:
+        """Отправляет задержанные письма, пока сервер отвечает."""
+        while self._retry and not self._stop_event.is_set():
+            item = self._retry.popleft()
+            try:
+                msg = self._build_message(item)
+                self._smtp_send(msg, LEVEL_BOX[item["level"]])
+                self.sent += 1
+                self.retried += 1
+            except Exception as e:  # noqa: BLE001
+                self.failed += 1
+                self._note_smtp_error(e)
+                self._retry.appendleft(item)
+                return  # сервер всё ещё недоступен — не молотим
 
 
 # --------------------------------------------------------------- singleton
@@ -268,7 +327,13 @@ class MailLoggingHandler(logging.Handler):
     Подключается к корневому logger'у: ERROR -> app_error,
     WARNING -> app_warning, INFO -> app_log. События самого
     mail_logger пропускаются (защита от самозацикливания).
+    Служебные сообщения сторонних библиотек (mysql.connector
+    пишет INFO о загрузке плагинов авторизации при каждом соединении)
+    отфильтровываются: это шум, а не события приложения.
     """
+
+    # логгеры, чьи записи не пересылаются почтой
+    _NOISY_LOGGERS = ("mysql.connector", "mail_logger")
 
     def __init__(self, mail: MailLogger, level: int = logging.INFO):
         super().__init__(level=level)
@@ -276,8 +341,8 @@ class MailLoggingHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            if record.name == "mail_logger":
-                return  # не пересылаем собственные события
+            if record.name.startswith(self._NOISY_LOGGERS):
+                return  # собственные события и шум сторонних библиотек
             message = record.getMessage()
             if len(message) > 200:
                 subject = message[:197] + "..."
