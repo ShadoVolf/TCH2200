@@ -67,7 +67,12 @@ class SyncWorker(threading.Thread):
         self._last_cleanup_monotonic = 0.0
         self.last_cleanup: dict = {}
         # --- статус для веб-интерфейса ---
-        self.status_lock = threading.Lock()
+        # RLock, а не Lock: status() захватывает его и внутри вызывает
+        # cleanup_status() с тем же захватом. threading.Lock (нереентерабельный)
+        # на повторном захвате тем же потоком давал вечный дедлок — «Обзор» и
+        # /api/status зависали после входа на каждом запросе
+        # (эксплуатация 2026-12-17 15:16).
+        self.status_lock = threading.RLock()
         self.started_at = None
         self.last_start: str | None = None
         self.last_finish: str | None = None
