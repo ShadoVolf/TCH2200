@@ -20,6 +20,8 @@ DEFAULT_CONFIG = {
     'web_enabled': '1',
     'web_host': '0.0.0.0',      # 0.0.0.0 = доступ из общей сети (LAN)
     'web_port': '8000',
+    'web_db_connect_timeout': '10',  # сек. ожидания подключения к MySQL
+    'web_lock_wait_timeout': '10',   # сек. ожидания блокировок таблиц в запросах
     # --- Почтовый лог (P_Mail_Server_console) ---
     'mail_enabled': '1',
     'mail_host': '127.0.0.1',   # SMTP-сервер P_Mail_Server_console

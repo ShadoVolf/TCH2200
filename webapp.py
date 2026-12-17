@@ -65,14 +65,38 @@ RUN_COLUMNS = [
 PUBLIC_PATHS = ("/login", "/static", "/api/health")
 
 
+def _setting_int(cfg: dict, key: str, default: int) -> int:
+    """Целочисленная настройка из settings.cfg с ограничением 1..3600 с."""
+    try:
+        value = int(str(cfg.get(key, "") or "").strip() or default)
+    except ValueError:
+        value = default
+    return max(1, min(3600, value))
+
+
 @contextmanager
 def db_conn():
-    """Отдельное подключение MySQL на запрос (настройки из settings.cfg)."""
+    """Отдельное подключение MySQL на запрос (настройки из settings.cfg).
+
+    Ограничения (web_db_connect_timeout / web_lock_wait_timeout, сек) не дают
+    странице «висеть вечно», если MySQL недоступен или таблица заблокирована
+    долгой вставкой/ALTER: запрос завершится ошибкой с понятным сообщением
+    («Ошибка БД…»), а не бесконечной загрузкой в браузере.
+    """
     cfg = APP_CONFIG
     conn = mysql.connector.connect(
         host=cfg.get("host"), user=cfg.get("user"), password=cfg.get("password"),
-        database=cfg.get("database"), charset=cfg.get("charset", "cp1251"))
+        database=cfg.get("database"), charset=cfg.get("charset", "cp1251"),
+        connection_timeout=_setting_int(cfg, "web_db_connect_timeout", 10))
     try:
+        lock_wait = _setting_int(cfg, "web_lock_wait_timeout", 10)
+        cur = conn.cursor()
+        for var in ("lock_wait_timeout", "innodb_lock_wait_timeout"):
+            try:
+                cur.execute(f"SET SESSION {var} = {lock_wait}")
+            except MySQLError:
+                pass  # переменная не поддерживается сервером — работает без неё
+        cur.close()
         yield conn
     finally:
         try:

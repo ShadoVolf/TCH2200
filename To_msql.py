@@ -165,7 +165,7 @@ def create_mysql_tables_if_not_exist(mysql_conn):
                 REF_CL DOUBLE,
                 Batch_ID INTEGER,
                 UNIQUE KEY unique_msk_run (MSK_NAME, Create_Date, Batch_ID)
-            ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
+            ) ENGINE=InnoDB DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
         """)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS tch2200_item_run (
@@ -189,7 +189,7 @@ def create_mysql_tables_if_not_exist(mysql_conn):
                 ActiveNetwork VARCHAR(50),
                 PL VARCHAR(50),
                 UNIQUE KEY unique_run (msk_name, batch_id, RunId)
-            ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
+            ) ENGINE=InnoDB DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
         """)
         cursor.execute("""
                     CREATE TABLE IF NOT EXISTS tch2200_measurement_data (
@@ -243,7 +243,7 @@ def create_mysql_tables_if_not_exist(mysql_conn):
                         FileName VARCHAR(255),
                         ReferenceFrequency DOUBLE,
                         PRIMARY KEY (msk_name, batch_id, RunId, TimeStamp)
-                    ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
+                    ) ENGINE=InnoDB DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
                 """)
         if not column_exists(cursor, 'tch2200_measurement_data', 'msk_id'):
             cursor.execute("ALTER TABLE tch2200_measurement_data ADD COLUMN msk_id INT NOT NULL AFTER batch_id")
@@ -255,7 +255,7 @@ def create_mysql_tables_if_not_exist(mysql_conn):
                 Message CHAR(250),
                 Date CHAR(100),
                 IP CHAR(100)
-            ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
+            ) ENGINE=InnoDB DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
         """)
         # Таблица files
         cursor.execute("""
@@ -276,7 +276,7 @@ def create_mysql_tables_if_not_exist(mysql_conn):
                 KEY files_idx1 (Name),
                 KEY files_idx2 (MD5),
                 KEY files_idx3 (Machine_Type)
-            ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
+            ) ENGINE=InnoDB DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
         """)
         # Таблица saunders
         cursor.execute("""
@@ -290,7 +290,7 @@ def create_mysql_tables_if_not_exist(mysql_conn):
                 Archive TINYINT(1) DEFAULT 0,
                 PRIMARY KEY (N),
                 UNIQUE KEY N (N)
-            ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
+            ) ENGINE=InnoDB DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
         """)
         new_columns = {
             'Position': 'INT',

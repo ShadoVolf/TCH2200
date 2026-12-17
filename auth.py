@@ -73,7 +73,15 @@ def _sql_config(config: dict) -> dict:
 
 
 def _connect(config: dict):
-    conn = mysql.connector.connect(**_sql_config(config))
+    """Подключение MySQL с ограничением ожидания (web_db_connect_timeout, сек):
+    недоступный сервер не должен «висеть» на странице входа."""
+    params = _sql_config(config)
+    try:
+        timeout = int(str(config.get("web_db_connect_timeout", "") or "").strip() or 10)
+    except ValueError:
+        timeout = 10
+    params["connection_timeout"] = max(1, min(3600, timeout))
+    conn = mysql.connector.connect(**params)
     return conn
 
 
