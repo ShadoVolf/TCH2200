@@ -7,7 +7,8 @@
   (Subject + первый text/*-блок), поэтому тема и тело заполняются
   корректными заголовками;
 * маршрут определяется уровнем события:
-      INFO            -> app_log@<домен>     (штатная работа, новые данные)
+      INFO            -> app_log@<домен>     (только при mail_info_enabled=1;
+                                               по умолчанию INFO-письма не отправляются)
       WARNING         -> app_warning@<домен> (предупреждения)
       ERROR/CRITICAL  -> app_error@<домен>   (ошибки)
 * ящики app_log / app_warning / app_error должны существовать на
@@ -70,6 +71,7 @@ class MailConfig:
     max_per_minute: int = 30   # защита почтового сервера от шторма
     retry_cache: int = 100     # писем, удерживаемых при сбоях SMTP
     retry_log_seconds: int = 300  # как часто напоминать о сбоях SMTP
+    info_enabled: bool = False  # отправлять INFO-письма (mail_info_enabled)
 
 
 def mail_config_from_settings(config: dict) -> MailConfig:
@@ -88,6 +90,7 @@ def mail_config_from_settings(config: dict) -> MailConfig:
         max_per_minute=get_int(config, "mail_max_per_minute", 30) or 30,
         retry_cache=get_int(config, "mail_retry_cache", 100) or 100,
         retry_log_seconds=get_int(config, "mail_retry_log_seconds", 300) or 300,
+        info_enabled=get_bool(config, "mail_info_enabled", False),
     )
 
 
@@ -141,6 +144,7 @@ class MailLogger:
             "enabled": self.cfg.enabled,
             "host": f"{self.cfg.host}:{self.cfg.port}",
             "domain": self.cfg.domain,
+            "info_enabled": self.cfg.info_enabled,
             "queued": self._queue.qsize() + len(self._retry),
             "sent": self.sent,
             "failed": self.failed,
@@ -157,6 +161,11 @@ class MailLogger:
         if level not in LEVEL_BOX:
             level = "info"
         if not self.cfg.enabled:
+            return False
+        # на почтовый сервер по умолчанию уходят только предупреждения и
+        # ошибки; INFO-письма («Новые данные», вход/запуск/остановка)
+        # включаются ключом mail_info_enabled=1
+        if level == "info" and not self.cfg.info_enabled:
             return False
         # защита от шторма: не более max_per_minute в минуту
         now = time.monotonic()
@@ -200,7 +209,9 @@ class MailLogger:
         """Уведомление о новых данных в ящик app_log (INFO).
 
         Вызывается после успешного цикла синхронизации, когда появились
-        новые записи (измерения / запуски / МСК).
+        новые записи (измерения / запуски / МСК). При mail_info_enabled=0
+        (по умолчанию) письмо не отправляется — на почтовый сервер уходят
+        только предупреждения и ошибки.
         """
         body = summary
         if table_text:
@@ -331,8 +342,9 @@ class MailLoggingHandler(logging.Handler):
     вход (HTTP-лог, пошаговый лог авторизации, SQL-лог) — если зеркалиро-
     вать их в app_log, лимит 30 писем/мин исчерпывается за первый же
     вход и остальные письма отбрасываются. INFO-письма отправляются
-    только явными вызовами mail.info(...) («Вход в веб-интерфейс»,
-    «Новые данные», «Запуск синхронизации» и т.п.).
+    только явными вызовами mail.info(...) — и только при
+    mail_info_enabled=1 («Вход в веб-интерфейс», «Новые данные»,
+    «Запуск синхронизации» и т.п.).
 
     События самого mail_logger пропускаются (защита от самозацикливания).
     Служебные сообщения сторонних библиотек (mysql.connector пишет INFO
