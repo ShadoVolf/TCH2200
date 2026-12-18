@@ -15,6 +15,7 @@
     <a href="/measurements" class="{{ 'active' if page == 'measurements' else '' }}">Измерения</a>
     <a href="/runs" class="{{ 'active' if page == 'runs' else '' }}">Запуски</a>
     <a href="/log" class="{{ 'active' if page == 'log' else '' }}">Журнал</a>
+    {% if is_admin %}<a href="/settings" class="{{ 'active' if page == 'settings' else '' }}">Настройки</a>{% endif %}
   </nav>
   <div class="userbox">
     <span class="badge {{ 'badge-admin' if is_admin else 'badge-operator' }}">{{ role or "Оператор ПСИ" }}</span>

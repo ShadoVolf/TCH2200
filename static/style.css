@@ -126,3 +126,19 @@ label { display: block; margin: 12px 0 4px; font-weight: 600; font-size: 13px; }
 /* ---------- пагинация ---------- */
 .pager { display: flex; align-items: center; gap: 12px; margin: 4px 0 24px; }
 .pager-info { color: var(--muted); font-size: 13px; }
+
+/* ---------- вкладка «Настройки» ---------- */
+.settings-form { margin-top: 4px; }
+.settings-input, .settings-select {
+  width: 100%; border: 1px solid var(--border); border-radius: 8px;
+  padding: 8px 10px; font: inherit; background: #fff; color: var(--text);
+}
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; align-items: start; }
+.form-grid label { margin-top: 14px; }
+.form-hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+.form-hint + label { margin-top: 14px; }
+.checkbox-line { display: flex; align-items: center; gap: 8px; margin: 16px 0 10px; }
+.checkbox-line input { width: 16px; height: 16px; flex: none; }
+.checkbox-label { margin: 0; font-weight: 500; font-size: 13px; display: inline; }
+.alert-ok { background: #e8f5e9; color: var(--ok); border: 1px solid #c3e6cb; }
+@media (max-width: 900px) { .form-grid { grid-template-columns: 1fr; } }

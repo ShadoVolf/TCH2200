@@ -15,6 +15,7 @@ DEFAULT_CONFIG = {
     'password': '43FPa!29S8HQeAW',
     'database': 'coordinator',
     'charset': 'cp1251',
+    'port': '3306',           # порт MySQL (по умолчанию стандартный)
     'serial': '004',
     # --- Веб-интерфейс (FastAPI) ---
     'web_enabled': '1',
@@ -35,6 +36,7 @@ DEFAULT_CONFIG = {
     'mail_max_per_minute': '30',    # защита почтового сервера от шторма
     'mail_retry_cache': '100',      # писем, удерживаемых при сбоях SMTP
     'mail_retry_log_seconds': '300',  # период WARNING о недоступности SMTP
+    'mail_info_enabled': '0',        # INFO-письма (по умолчанию только WARNING/ERROR)
     # --- SQL-лог в консоль (диагностика «зависших» запросов) ---
     'sql_log_enabled': '1',     # писать каждый SQL-запрос до выполнения
     # --- Авторизация (таблица пользователей MySQL, как в RoketBot) ---
@@ -47,6 +49,10 @@ DEFAULT_CONFIG = {
     # --- Запись измерений ---
     'sqlite_timeout': '3',      # сек. ожидания блокировки SQLite (read-only)
     'sync_state_file': 'sync_state.json',
+    # --- Папки синхронизации (локальное зеркало настроек из БД;
+    # используется, когда в program_options_service параметр не задан) ---
+    'run_file_directory': '',    # каталог данных партий (RunFileDirectory)
+    'options_file_directory': '',  # каталог конфигурационной базы (OptionsFileDirectory)
     # --- Очистка SQLite-данных старше N дней (retention) ---
     'cleanup_enabled': '1',          # включить автоматическую очистку
     'cleanup_retention_days': '15',  # хранить данные не старше 15 дней
@@ -103,6 +109,107 @@ def read_or_create_settings(settings_file='settings.cfg') -> Dict[str, str]:
         logger.info(f"Файл настроек {settings_file} обновлён/создан.")
 
     return config
+
+
+def save_settings_file(settings_file: str = 'settings.cfg',
+                       updates: Optional[Dict[str, str]] = None) -> bool:
+    """Атомарно (tmp + os.replace) обновляет/добавляет ключи в settings.cfg.
+
+    Порядок существующих строк и комментарии сохраняются; значение из
+    updates перезаписывает совпадающий ключ, отсутствующий ключ
+    добавляется в конец. Используется вкладкой «Настройки»
+    веб-интерфейса (папки синхронизации, подключение к БД).
+    """
+    updates = {str(k): str(v) for k, v in (updates or {}).items()}
+    lines: List[str] = []
+    written = set()
+    if os.path.exists(settings_file):
+        with open(settings_file, 'r', encoding='utf-8') as f:
+            raw_lines = f.read().splitlines()
+        for line in raw_lines:
+            stripped = line.strip()
+            if stripped and '=' in stripped and not stripped.startswith('#'):
+                key = stripped.split('=', 1)[0].strip()
+                if key in updates:
+                    lines.append(f"{key}={updates[key]}")
+                    written.add(key)
+                    continue
+            if line:
+                lines.append(line)
+    for key, value in updates.items():
+        if key not in written:
+            lines.append(f"{key}={value}")
+    tmp = settings_file + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + ('\n' if lines else ''))
+        os.replace(tmp, settings_file)
+        return True
+    except OSError as e:
+        logger.warning(f"Не удалось обновить файл настроек {settings_file}: {e}")
+        return False
+
+
+def get_program_option(mysql_conn, options_id: int, param_name: str) -> Optional[str]:
+    """Значение параметра по имени из program_options_service (или None)."""
+    cursor = mysql_conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT Value FROM program_options_service WHERE ID = %s AND Parametr = "
+            "(SELECT ID FROM program_options_parameters WHERE Name = %s)",
+            (options_id, param_name))
+        row = cursor.fetchone()
+        return row[0] if row else None
+    except MySQLError as e:
+        logger.error(f"Ошибка чтения параметра {param_name} из program_options_service: {e}")
+        return None
+    finally:
+        cursor.close()
+
+
+def save_program_option(mysql_conn, options_id: int, param_name: str, value: str) -> bool:
+    """Сохраняет значение параметра в program_options_service (UPDATE/INSERT).
+
+    Параметр ищется в справочнике program_options_parameters по имени;
+    если записи для этого ID ещё нет — вставляется. Так вкладка
+    «Настройки» веб-интерфейса меняет RunFileDirectory /
+    OptionsFileDirectory на сервере (в БД).
+    """
+    cursor = mysql_conn.cursor()
+    try:
+        cursor.execute("SELECT ID FROM program_options_parameters WHERE Name = %s",
+                       (param_name,))
+        row = cursor.fetchone()
+        if not row:
+            logger.error(f"Параметр {param_name!r} не найден в program_options_parameters")
+            return False
+        param_id = row[0]
+        cursor.execute(
+            "SELECT Value FROM program_options_service WHERE ID = %s AND Parametr = %s",
+            (options_id, param_id))
+        if cursor.fetchone() is not None:
+            cursor.execute(
+                "UPDATE program_options_service SET Value = %s "
+                "WHERE ID = %s AND Parametr = %s",
+                (value, options_id, param_id))
+        else:
+            cursor.execute(
+                "INSERT INTO program_options_service (ID, Parametr, Value) "
+                "VALUES (%s, %s, %s)",
+                (options_id, param_id, value))
+        mysql_conn.commit()
+        logger.info(f"Сохранён параметр {param_name}={value!r} в program_options_service "
+                    f"(ID={options_id})")
+        return True
+    except MySQLError as e:
+        logger.error(f"Ошибка сохранения параметра {param_name} в program_options_service: {e}")
+        try:
+            mysql_conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+    finally:
+        cursor.close()
 
 
 def get_local_ip() -> str:
