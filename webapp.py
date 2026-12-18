@@ -232,7 +232,7 @@ def create_app(config: dict) -> FastAPI:
         if not auth.login_allowed(ip):
             logger.warning(f"Вход: отклонён — превышен лимит попыток с IP {ip} "
                            "(не более 8 за минуту)")
-            return RedirectResponse("/login?error=Слишком+много+попыток+входа+—+подождите+минуту",
+            return RedirectResponse("/login?error=Слишком+много+попыток+входа—подождите+минуту",
                                     status_code=302)
         # auth.authenticate печатает в консоль пошаговый лог проверки
         # (подключение, таблица, поиск пользователя, пароль, роль)
@@ -624,7 +624,8 @@ def main() -> None:
             _mc.connect(host=config["host"], user=config["user"],
                         password=config["password"], database=config["database"],
                         charset=config.get("charset", "cp1251")))
-        create_mysql_tables_if_not_exist(conn)
+        create_mysql_tables_if_not_exist(
+            conn, migrate_pk=get_bool(config, "migrate_measurement_pk", False))
         create_config_tables(conn, config["serial"])
         report = auth.ensure_auth_tables(config)
         conn.close()
