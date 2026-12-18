@@ -4,7 +4,8 @@
 * вход по таблице пользователей MySQL с ролями «Администратор» и
   «Оператор ПСИ» (по образцу RoketBot, модуль auth.py);
 * страницы: Обзор (состояние синхронизации, статистика), Измерения
-  (фильтры + экспорт CSV), Запуски (ItemRun), Журнал (sync_log);
+  (фильтры + экспорт CSV), Запуски (ItemRun), Журнал (sync_log), Настройки
+  (папки синхронизации, подключение к БД — только Администратор);
 * роли: Администратор — полный доступ и кнопка «Синхронизировать сейчас»,
   Оператор ПСИ — просмотр;
 * работа в общей сети: сервер слушает web_host (по умолчанию 0.0.0.0),
@@ -24,6 +25,7 @@ import logging
 import os
 import time
 from contextlib import contextmanager
+from urllib.parse import quote
 
 import mysql.connector
 from mysql.connector import Error as MySQLError
@@ -34,7 +36,9 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 import auth
-from config_loader import get_bool, get_int, get_local_ip, read_or_create_settings
+from config_loader import (get_bool, get_int, get_local_ip, read_or_create_settings,
+                           get_program_option, get_program_options_id,
+                           save_program_option, save_settings_file)
 from mail_logger import MailLoggingHandler, get_mail_logger, init_mail_logger
 import sql_logging
 from sync_config import create_config_tables
@@ -48,6 +52,9 @@ TEMPLATES = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
 
 APP_CONFIG: dict = {}
 _worker: SyncWorker | None = None
+# файл настроек (используется вкладкой «Настройки» для записи;
+# задаётся в main() значением --settings)
+_settings_file: str = "settings.cfg"
 
 # Колонки таблиц измерений/запусков в веб-интерфейсе
 MEAS_COLUMNS = [
@@ -98,6 +105,7 @@ def db_conn(statement_timeout: int | None = None):
         mysql.connector.connect(
             host=cfg.get("host"), user=cfg.get("user"), password=cfg.get("password"),
             database=cfg.get("database"), charset=cfg.get("charset", "cp1251"),
+            port=get_int(cfg, "port", 3306) or 3306,
             connection_timeout=_setting_int(cfg, "web_db_connect_timeout", 10)))
     try:
         if statement_timeout is not None:
@@ -232,7 +240,7 @@ def create_app(config: dict) -> FastAPI:
         if not auth.login_allowed(ip):
             logger.warning(f"Вход: отклонён — превышен лимит попыток с IP {ip} "
                            "(не более 8 за минуту)")
-            return RedirectResponse("/login?error=Слишком+много+попыток+входа+—+подождите+минуту",
+            return RedirectResponse("/login?error=Слишком+много+попыток+входа—подождите+минуту",
                                     status_code=302)
         # auth.authenticate печатает в консоль пошаговый лог проверки
         # (подключение, таблица, поиск пользователя, пароль, роль)
@@ -332,7 +340,7 @@ def create_app(config: dict) -> FastAPI:
         Вынесено из роута «/»: SELECT COUNT(*) FROM tch2200_measurement_data
         на большой таблице выполняется ~14 с и раньше останавливал отрисовку
         страницы после входа. Страница сразу показывает «…», значения
-        появляются после ответа этого эндпоинта. Роут синхронный (пул
+        появляются после ответа этого эндпойнта. Роут синхронный (пул
         потоков FastAPI — долгий COUNT не мешает другим страницам); лимит
         длительности сессии — web_stats_timeout (по умолчанию 30 с).
         """
@@ -585,6 +593,214 @@ def create_app(config: dict) -> FastAPI:
         logger.info("Запуск очистки SQLite вручную из веб-интерфейса")
         return RedirectResponse("/", status_code=302)
 
+    # ------------------------------------------------------------- настройки
+    def _current_options_id(worker: SyncWorker | None, conn) -> int | None:
+        """ID записи program_options_id для этого ПК (из воркера или из БД)."""
+        if worker is not None and worker.settings:
+            oid = worker.settings.get("_options_id")
+            if oid is not None:
+                return oid
+        serial = str(APP_CONFIG.get("serial", "") or "")
+        try:
+            return get_program_options_id(conn, serial, get_local_ip())
+        except MySQLError:
+            return None
+
+    def _folder_settings_ctx(worker: SyncWorker | None) -> dict:
+        """Текущие значения папок синхронизации (воркер + локальное зеркало)."""
+        run_local = str(APP_CONFIG.get("run_file_directory", "") or "")
+        opt_local = str(APP_CONFIG.get("options_file_directory", "") or "")
+        if worker is not None and worker.settings:
+            run_dir = str(worker.settings.get("RunFileDirectory", "") or "") or run_local
+            opt_dir = str(worker.settings.get("OptionsFileDirectory", "") or "") or opt_local
+        else:
+            run_dir, opt_dir = run_local, opt_local
+        return {"run_dir": run_dir, "options_dir": opt_dir,
+                "run_dir_local": run_local, "options_dir_local": opt_local}
+
+    @app.get("/settings", response_class=HTMLResponse)
+    def settings_page(request: Request, saved: str = "", error: str = ""):
+        """Вкладка «Настройки»: папки синхронизации и подключение к БД.
+
+        Доступна только Администратору (не-администратор редиректится на
+        «Обзор»). Значения папок показываются из трёх источников: БД
+        (program_options_service), локальное зеркало (settings.cfg) и
+        применяемое сейчас (настройки воркера).
+        """
+        session = getattr(request.state, "session", None) or {}
+        if not session.get("is_admin"):
+            return RedirectResponse("/", status_code=302)
+        worker = get_worker()
+        ctx = base_ctx(request, page="settings")
+        ctx.update(_folder_settings_ctx(worker))
+        ctx["saved"] = saved
+        if error:
+            ctx["error"] = error
+        try:
+            with db_conn() as conn:
+                options_id = _current_options_id(worker, conn)
+                ctx["db_run_dir"] = (get_program_option(conn, options_id, "RunFileDirectory")
+                                     if options_id is not None else None)
+                ctx["db_options_dir"] = (get_program_option(conn, options_id, "OptionsFileDirectory")
+                                         if options_id is not None else None)
+            ctx["db_ok"] = True
+        except MySQLError as e:
+            ctx["db_ok"] = False
+            ctx["db_run_dir"] = ctx["db_options_dir"] = None
+            if not error:
+                ctx["error"] = f"БД недоступна: {e}"
+        # поля подключения к БД (локальный settings.cfg)
+        ctx["db_host"] = str(APP_CONFIG.get("host", "") or "")
+        ctx["db_port"] = get_int(APP_CONFIG, "port", 3306) or 3306
+        ctx["db_user"] = str(APP_CONFIG.get("user", "") or "")
+        ctx["db_password"] = str(APP_CONFIG.get("password", "") or "")
+        ctx["db_database"] = str(APP_CONFIG.get("database", "") or "")
+        ctx["db_charset"] = str(APP_CONFIG.get("charset", "cp1251") or "cp1251")
+        return TEMPLATES.TemplateResponse(request, "settings.html", ctx)
+
+    @app.post("/settings/folders")
+    def settings_folders(request: Request,
+                         run_file_directory: str = Form(default=""),
+                         options_file_directory: str = Form(default=""),
+                         save_to_db: bool = Form(default=False)):
+        """Сохраняет папки синхронизации локально (settings.cfg) и в БД.
+
+        В БД значения пишутся в program_options_service (RunFileDirectory /
+        OptionsFileDirectory) — их читает и консольная версия; локально —
+        зеркало в settings.cfg. Работающему воркеру папки применяются
+        сразу, следующий цикл читает новые каталоги.
+        """
+        require_admin(request)
+        run_dir = (run_file_directory or "").strip()
+        options_dir = (options_file_directory or "").strip()
+        if not run_dir:
+            return RedirectResponse(f"/settings?error={quote('Укажите папку данных (RunFileDirectory)')}",
+                                    status_code=302)
+        if not os.path.isdir(run_dir):
+            logger.warning(f"Указанная папка данных не существует: {run_dir} "
+                           "(значение всё равно сохранено)")
+        updates = {"run_file_directory": run_dir}
+        if options_dir:
+            updates["options_file_directory"] = options_dir
+        if not save_settings_file(_settings_file, updates):
+            return RedirectResponse(f"/settings?error={quote('Не удалось записать settings.cfg')}",
+                                    status_code=302)
+        APP_CONFIG.update(updates)
+        notes = ["локально (settings.cfg)"]
+        if save_to_db:
+            saved_params, failed_params = [], []
+            try:
+                with db_conn() as conn:
+                    options_id = _current_options_id(get_worker(), conn)
+                    if options_id is None:
+                        return RedirectResponse(
+                            f"/settings?error={quote('Не найдена запись program_options_id для этого ПК — в БД не сохранено')}",
+                            status_code=302)
+                    for param_name, value in (("RunFileDirectory", run_dir),
+                                              ("OptionsFileDirectory", options_dir)):
+                        if not value:
+                            continue
+                        if save_program_option(conn, options_id, param_name, value):
+                            saved_params.append(param_name)
+                        else:
+                            failed_params.append(param_name)
+            except MySQLError as e:
+                return RedirectResponse(
+                    f"/settings?error={quote(f'Ошибка БД при сохранении папок: {e}')}",
+                    status_code=302)
+            if saved_params:
+                notes.append("в БД: " + ", ".join(saved_params))
+            if failed_params:
+                notes.append("НЕ сохранены в БД: " + ", ".join(failed_params))
+        worker = get_worker()
+        if worker is not None and worker.is_alive():
+            worker.apply_folders(run_dir, options_dir or None)
+            worker.trigger_now()
+        logger.info(f"Настройки папок синхронизации сохранены ({'; '.join(notes)}): "
+                    f"данные='{run_dir}', конфигурация='{options_dir or '—'}'")
+        return RedirectResponse("/settings?saved=folders", status_code=302)
+
+    @app.post("/settings/db")
+    def settings_db(request: Request,
+                    host: str = Form(default=""),
+                    port: str = Form(default="3306"),
+                    user: str = Form(default=""),
+                    password: str = Form(default=""),
+                    database: str = Form(default=""),
+                    charset: str = Form(default="cp1251")):
+        """Сохраняет параметры подключения к MySQL (после пробного подключения).
+
+        Новые параметры сначала проверяются реальным подключением — при
+        ошибке настройки не сохраняются (нельзя «потерять» доступ).
+        Сохраняются локально в settings.cfg; веб-запросы используют их
+        сразу (db_conn читает APP_CONFIG), фоновая синхронизация
+        перезапускается с новыми параметрами.
+        """
+        require_admin(request)
+        host = (host or "").strip()
+        user = (user or "").strip()
+        database = (database or "").strip()
+        charset = (charset or "cp1251").strip() or "cp1251"
+        try:
+            port_num = int(str(port).strip())
+        except ValueError:
+            return RedirectResponse(
+                f"/settings?error={quote('Порт должен быть числом (1-65535)')}",
+                status_code=302)
+        if not (1 <= port_num <= 65535):
+            return RedirectResponse(
+                f"/settings?error={quote('Порт вне диапазона 1-65535')}",
+                status_code=302)
+        if not host or not user or not database:
+            return RedirectResponse(
+                f"/settings?error={quote('Заполните host, user и database')}",
+                status_code=302)
+        if not password and APP_CONFIG.get("password"):
+            # пустое поле пароля = сохранить прежний
+            password = str(APP_CONFIG.get("password"))
+        try:
+            test_conn = mysql.connector.connect(
+                host=host, port=port_num, user=user, password=password,
+                database=database, charset=charset,
+                connection_timeout=_setting_int(APP_CONFIG, "web_db_connect_timeout", 10))
+            test_conn.close()
+        except MySQLError as e:
+            logger.warning(f"Настройки БД не сохранены: подключение с новыми "
+                           f"параметрами не удалось: {e}")
+            return RedirectResponse(
+                f"/settings?error={quote(f'Подключение с новыми параметрами не удалось — настройки не сохранены: {e}')}",
+                status_code=302)
+        updates = {"host": host, "port": str(port_num), "user": user,
+                   "password": password, "database": database, "charset": charset}
+        if not save_settings_file(_settings_file, updates):
+            return RedirectResponse(f"/settings?error={quote('Не удалось записать settings.cfg')}",
+                                    status_code=302)
+        APP_CONFIG.update(updates)
+        restarted = _restart_worker_if_running()
+        logger.info(f"Настройки подключения к БД сохранены"
+                    f"{' (синхронизация перезапущена)' if restarted else ''}: "
+                    f"{host}:{port_num}/{database}")
+        return RedirectResponse("/settings?saved=db", status_code=302)
+
+    def _restart_worker_if_running() -> bool:
+        """Перезапускает фоновую синхронизацию с новыми параметрами БД."""
+        global _worker
+        old = _worker
+        if old is None:
+            return False
+        old.stop()
+        if old.is_alive():
+            old.join(timeout=60)
+        if old.is_alive():
+            logger.error("Старый поток синхронизации не завершился за 60 с — "
+                         "новый воркер не запускается; изменения применятся "
+                         "после перезапуска веб-интерфейса")
+            return False
+        worker = build_worker(_settings_file)
+        _worker = worker
+        worker.start()
+        return True
+
     return app
 
 
@@ -593,7 +809,7 @@ def get_worker() -> SyncWorker | None:
 
 
 def main() -> None:
-    global _worker
+    global _worker, _settings_file
     import argparse
 
     import uvicorn
@@ -604,6 +820,7 @@ def main() -> None:
     parser.add_argument("--settings", default="settings.cfg", help="файл настроек")
     args = parser.parse_args()
 
+    _settings_file = args.settings
     config = read_or_create_settings(args.settings)
 
     logging.basicConfig(level=logging.INFO,
@@ -623,7 +840,8 @@ def main() -> None:
         conn = sql_logging.wrap_connection(
             _mc.connect(host=config["host"], user=config["user"],
                         password=config["password"], database=config["database"],
-                        charset=config.get("charset", "cp1251")))
+                        charset=config.get("charset", "cp1251"),
+                        port=get_int(config, "port", 3306) or 3306))
         create_mysql_tables_if_not_exist(
             conn, migrate_pk=get_bool(config, "migrate_measurement_pk", False))
         create_config_tables(conn, config["serial"])
