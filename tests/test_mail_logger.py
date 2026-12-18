@@ -17,7 +17,12 @@ from mail_logger import MailConfig, MailLogger  # noqa: E402
 def make_logger(**overrides) -> MailLogger:
     kwargs = dict(enabled=True, host="127.0.0.1", port=2525,
                   domain="test.local", mail_from="tch2200",
-                  dedup_seconds=60, max_per_minute=100)
+                  dedup_seconds=60, max_per_minute=100,
+                  # INFO-письма включены (mail_info_enabled=1): эти тесты
+                  # проверяют маршрут/формат/повтор INFO-писем; по умолчанию
+                  # (info_enabled=0) в почту уходят только WARNING/ERROR —
+                  # это проверяется в tests/test_settings_ui.py
+                  info_enabled=True)
     kwargs.update(overrides)
     return MailLogger(MailConfig(**kwargs), context="тест")
 
