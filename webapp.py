@@ -232,7 +232,7 @@ def create_app(config: dict) -> FastAPI:
         if not auth.login_allowed(ip):
             logger.warning(f"Вход: отклонён — превышен лимит попыток с IP {ip} "
                            "(не более 8 за минуту)")
-            return RedirectResponse("/login?error=Слишком+много+попыток+входа—подождите+минуту",
+            return RedirectResponse("/login?error=Слишком+много+попыток+входа+—+подождите+минуту",
                                     status_code=302)
         # auth.authenticate печатает в консоль пошаговый лог проверки
         # (подключение, таблица, поиск пользователя, пароль, роль)
