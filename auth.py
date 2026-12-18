@@ -9,7 +9,7 @@ Role (id) и раскрывается через справочник users_role
   * «Оператор ПСИ»   — просмотр данных (обзор, измерения, запуски, журнал).
 
 Пароли в таблице пользователей: сравниваются открытым текстом, а если в БД
-хранится hex-хеш длиной 32/40/64 символа — по MD5/SHA-1/SHA-256. Пустой
+хранится hex-хеш длиной 32/40/64 символов — по MD5/SHA-1/SHA-256. Пустой
 пароль в БД не даёт войти.
 
 Имена таблиц/ролей настраиваются в settings.cfg (auth_users_table,
@@ -69,9 +69,15 @@ def _cfg(config: dict, key: str, default: str) -> str:
 
 
 def _sql_config(config: dict) -> dict:
-    """Параметры подключения MySQL из settings.cfg."""
-    return {k: config[k] for k in ["host", "user", "password", "database", "charset"]
-            if k in config}
+    """Параметры подключения MySQL из settings.cfg (включая порт)."""
+    params = {k: config[k] for k in ["host", "user", "password", "database", "charset"]
+              if k in config}
+    try:
+        port = int(str(config.get("port", "") or "").strip() or "3306")
+    except ValueError:
+        port = 3306
+    params["port"] = port
+    return params
 
 
 def _connect(config: dict):
