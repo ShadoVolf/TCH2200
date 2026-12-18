@@ -114,6 +114,26 @@ class SyncWorker(threading.Thread):
         self._stop_event.set()
         self._run_now.set()
 
+    def apply_folders(self, run_file_directory: str | None,
+                      options_file_directory: str | None) -> None:
+        """Применяет новые папки синхронизации без перезапуска потока.
+
+        Вызывается вкладкой «Настройки» после сохранения значений:
+        следующие циклы читают данные и конфигурацию из новых каталогов
+        (значения уже сохранены в БД и settings.cfg).
+        """
+        if not self.settings:
+            return
+        with self.status_lock:
+            if run_file_directory:
+                self.settings["RunFileDirectory"] = run_file_directory
+            if options_file_directory:
+                self.settings["OptionsFileDirectory"] = options_file_directory
+        if run_file_directory:
+            logger.info(f"Папка данных синхронизации изменена: {run_file_directory}")
+        if options_file_directory:
+            logger.info(f"Папка конфигурации изменена: {options_file_directory}")
+
     # ------------------------------------------------------------------ статус
     def status(self) -> dict:
         with self.status_lock:
@@ -162,6 +182,9 @@ class SyncWorker(threading.Thread):
     # --------------------------------------------------------------------- цикл
     def _connect(self) -> bool:
         sql_config = {k: self.config[k] for k in ["host", "user", "password", "database", "charset"]}
+        port = get_int(self.config, "port", 0)
+        if port:
+            sql_config["port"] = port
         try:
             self.mysql_conn = sql_logging.wrap_connection(mysql.connector.connect(**sql_config))
             logger.info("Соединение с MySQL установлено.")
@@ -174,10 +197,19 @@ class SyncWorker(threading.Thread):
         """Подготовка: настройки из БД, machine_id, IP (как в To_msql.main)."""
         try:
             settings = load_settings(self.mysql_conn, self.config["serial"])
-            root_path = settings.get("RunFileDirectory")
+            # Папка данных: значение из БД (RunFileDirectory) → локальное
+            # зеркало из settings.cfg (run_file_directory, вкладка
+            # «Настройки») → запасной каталог → значение по умолчанию
+            root_path = str(settings.get("RunFileDirectory") or "").strip()
+            if not root_path:
+                root_path = str(self.config.get("run_file_directory", "") or "").strip()
             if not root_path:
                 root_path = self.config.get("data_path", r"E:\ТЧХ2200")
             settings["RunFileDirectory"] = root_path
+            # Папка конфигурации: аналогичное локальное зеркало
+            if not str(settings.get("OptionsFileDirectory") or "").strip():
+                settings["OptionsFileDirectory"] = str(
+                    self.config.get("options_file_directory", "") or "").strip()
             self.settings = settings
 
             machine_id = get_machine_id_by_serial(self.mysql_conn, self.config["serial"])
