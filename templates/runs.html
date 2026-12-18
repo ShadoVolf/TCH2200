@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Запуски{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Запуски (ItemRun) <span class="muted">({{ total }})</span></h1>
+</div>
+
+<form method="get" action="/runs" class="filters">
+  <select name="msk">
+    <option value="">Все МСК</option>
+    {% for name in msk_names %}
+    <option value="{{ name }}" {{ 'selected' if name == f_msk else '' }}>{{ name }}</option>
+    {% endfor %}
+  </select>
+  <input type="number" name="batch" placeholder="Партия" value="{{ f_batch or '' }}" min="0">
+  <input type="number" name="run" placeholder="Запуск" value="{{ f_run or '' }}" min="0">
+  <input type="number" name="per_page" value="{{ per_page }}" min="10" max="200" title="Строк на странице">
+  <button type="submit" class="btn btn-primary">Показать</button>
+  <a href="/runs" class="btn btn-ghost">Сброс</a>
+</form>
+
+<div class="panel">
+  <table class="table table-compact">
+    <thead>
+      <tr>{% for _, title in columns %}<th>{{ title }}</th>{% endfor %}</tr>
+    </thead>
+    <tbody>
+      {% for r in rows %}
+      <tr>
+        {% for key, _ in columns %}<td>{{ r.get(key) if r.get(key) is not none else "" }}</td>{% endfor %}
+      </tr>
+      {% else %}
+      <tr><td colspan="{{ columns|length }}" class="empty">Нет данных по выбранным фильтрам</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% set base_url = "/runs" %}
+{% include "pager.html" %}
+{% endblock %}

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Вход{% endblock %}
+{% block content %}
+<div class="login-card">
+  <div class="login-logo">TCH2200</div>
+  <div class="login-sub">Вход в систему измерений</div>
+  {% if error %}
+  <div class="alert alert-error">{{ error }}</div>
+  {% endif %}
+  <form method="post" action="/login">
+    <input type="hidden" name="next" value="{{ next or '/' }}">
+    <label for="username">Логин</label>
+    <input type="text" id="username" name="username" required autofocus autocomplete="username">
+    <label for="password">Пароль</label>
+    <input type="password" id="password" name="password" required autocomplete="current-password">
+    <button type="submit" class="btn btn-primary btn-block">Войти</button>
+  </form>
+  <div class="login-note">Роли: Администратор, Оператор ПСИ.<br>Проверка по таблице пользователей MySQL.</div>
+</div>
+{% endblock %}

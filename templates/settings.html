@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+{% block title %}Настройки{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Настройки</h1>
+  <div class="muted">изменения применяются сразу: папки — со следующего цикла, БД — со следующего запроса</div>
+</div>
+
+{% if saved == 'folders' %}
+<div class="alert alert-ok">Папки синхронизации сохранены (локально в settings.cfg{% if db_ok %} и на сервере в БД{% endif %}).
+Следующий цикл синхронизации читает данные из новых каталогов.</div>
+{% elif saved == 'db' %}
+<div class="alert alert-ok">Настройки подключения к БД сохранены в settings.cfg. Веб-запросы используют их
+сразу; фоновая синхронизация перезапущена с новыми параметрами.</div>
+{% endif %}
+
+<div class="panel">
+  <div class="panel-head">Папки синхронизации</div>
+  <p class="form-hint">
+    Каталоги, из которых синхронизируются данные. Основные значения хранятся на сервере
+    (таблица <code>program_options_service</code>: параметры RunFileDirectory /
+    OptionsFileDirectory), локально в <code>settings.cfg</code> пишется зеркало —
+    оно используется, когда параметра в БД нет. Пустое поле «Папка конфигурации» не сохраняется.
+  </p>
+  <form method="post" action="/settings/folders" class="settings-form">
+    <label for="run_file_directory">Папка данных партий (RunFileDirectory)</label>
+    <input class="settings-input" type="text" id="run_file_directory" name="run_file_directory"
+           value="{{ run_dir }}" placeholder="например, E:\ТЧХ2200" required>
+    <p class="form-hint">Каталог, в котором ПО станции создаёт папки партий с файлами item.*.db.</p>
+
+    <label for="options_file_directory">Папка конфигурации (OptionsFileDirectory)</label>
+    <input class="settings-input" type="text" id="options_file_directory" name="options_file_directory"
+           value="{{ options_dir }}" placeholder="каталог с config.db">
+    <p class="form-hint">Каталог с конфигурационной базой SQLite станка (config.db).</p>
+
+    <div class="checkbox-line">
+      <input type="checkbox" id="save_to_db" name="save_to_db" value="1" checked>
+      <label class="checkbox-label" for="save_to_db">Сохранить также на сервере (в БД program_options_service)</label>
+    </div>
+    <button type="submit" class="btn btn-primary">Сохранить папки</button>
+  </form>
+
+  <table class="kv" style="margin-top:16px">
+    <tr>
+      <td>В БД (program_options_service)</td>
+      <td>{% if db_run_dir %}{{ db_run_dir }}{% else %}<span class="muted">не задан</span>{% endif %}
+        &nbsp;/&nbsp; {% if db_options_dir %}{{ db_options_dir }}{% else %}<span class="muted">не задан</span>{% endif %}</td>
+    </tr>
+    <tr>
+      <td>Локально (settings.cfg)</td>
+      <td>{% if run_dir_local %}{{ run_dir_local }}{% else %}<span class="muted">не задан</span>{% endif %}
+        &nbsp;/&nbsp; {% if options_dir_local %}{{ options_dir_local }}{% else %}<span class="muted">не задан</span>{% endif %}</td>
+    </tr>
+    <tr>
+      <td>Применяется сейчас</td>
+      <td>{% if run_dir %}{{ run_dir }}{% else %}<span class="muted">не задан</span>{% endif %}
+        &nbsp;/&nbsp; {% if options_dir %}{{ options_dir }}{% else %}<span class="muted">не задан</span>{% endif %}</td>
+    </tr>
+  </table>
+</div>
+
+<div class="panel">
+  <div class="panel-head">Подключение к MySQL</div>
+  <p class="form-hint">
+    Сохраняются локально в <code>settings.cfg</code> и используются всеми компонентами
+    (веб-запросы, фоновая синхронизация, консольная версия). Перед сохранением параметры
+    проверяются пробным подключением — при ошибке настройки не меняются.
+  </p>
+  <form method="post" action="/settings/db" class="settings-form">
+    <div class="form-grid">
+      <div>
+        <label for="db_host">Сервер (host)</label>
+        <input class="settings-input" type="text" id="db_host" name="host" value="{{ db_host }}" required>
+      </div>
+      <div>
+        <label for="db_port">Порт</label>
+        <input class="settings-input" type="number" min="1" max="65535" id="db_port" name="port" value="{{ db_port }}" required>
+      </div>
+      <div>
+        <label for="db_user">Пользователь</label>
+        <input class="settings-input" type="text" id="db_user" name="user" value="{{ db_user }}" required>
+      </div>
+      <div>
+        <label for="db_password">Пароль</label>
+        <input class="settings-input" type="password" id="db_password" name="password"
+               value="{{ db_password }}" autocomplete="new-password">
+        <p class="form-hint">Пустое поле — сохранить прежний пароль.</p>
+      </div>
+      <div>
+        <label for="db_database">База данных</label>
+        <input class="settings-input" type="text" id="db_database" name="database" value="{{ db_database }}" required>
+      </div>
+      <div>
+        <label for="db_charset">Кодировка</label>
+        <select class="settings-select" id="db_charset" name="charset">
+          {% for cs in ['cp1251', 'utf8', 'utf8mb4'] %}
+          <option value="{{ cs }}"{{ ' selected' if db_charset == cs else '' }}>{{ cs }}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <button type="submit" class="btn btn-primary" style="margin-top:16px">Проверить и сохранить</button>
+  </form>
+</div>
+{% endblock %}

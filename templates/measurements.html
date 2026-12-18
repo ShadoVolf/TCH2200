@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Измерения{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Измерения <span class="muted">({{ total }})</span></h1>
+  <div class="head-actions">
+    <a class="btn btn-ghost" href="/measurements/export.csv?msk={{ f_msk }}&batch={{ f_batch or '' }}&run={{ f_run or '' }}&date_from={{ f_date_from }}&date_to={{ f_date_to }}">Экспорт CSV</a>
+  </div>
+</div>
+
+<form method="get" action="/measurements" class="filters">
+  <select name="msk">
+    <option value="">Все МСК</option>
+    {% for name in msk_names %}
+    <option value="{{ name }}" {{ 'selected' if name == f_msk else '' }}>{{ name }}</option>
+    {% endfor %}
+  </select>
+  <input type="number" name="batch" placeholder="Партия" value="{{ f_batch or '' }}" min="0">
+  <input type="number" name="run" placeholder="Запуск" value="{{ f_run or '' }}" min="0">
+  <input type="date" name="date_from" value="{{ f_date_from }}" title="Дата с">
+  <input type="date" name="date_to" value="{{ f_date_to }}" title="Дата по">
+  <input type="number" name="per_page" value="{{ per_page }}" min="10" max="200" title="Строк на странице">
+  <button type="submit" class="btn btn-primary">Показать</button>
+  <a href="/measurements" class="btn btn-ghost">Сброс</a>
+</form>
+
+<div class="panel">
+  <table class="table table-compact">
+    <thead>
+      <tr>
+        {% for _, title in columns %}<th>{{ title }}</th>{% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in rows %}
+      <tr>
+        {% for key, _ in columns %}<td>{{ r.get(key) if r.get(key) is not none else "" }}</td>{% endfor %}
+      </tr>
+      {% else %}
+      <tr><td colspan="{{ columns|length }}" class="empty">Нет данных по выбранным фильтрам</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% include "pager.html" %}
+{% endblock %}

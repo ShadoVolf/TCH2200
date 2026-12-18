@@ -1,0 +1,176 @@
+{% extends "base.html" %}
+{% block title %}Обзор{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Обзор</h1>
+  <div class="head-actions">
+    {% if is_admin %}
+    <form method="post" action="/sync/now" class="inline-form">
+      <button type="submit" class="btn btn-primary">Синхронизировать сейчас</button>
+    </form>
+    <form method="post" action="/cleanup/now" class="inline-form">
+      <button type="submit" class="btn">Очистить SQLite сейчас</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+
+<div class="cards">
+  <div class="card">
+    <div class="card-value" id="stat-msk" title="Загружается…">…</div>
+    <div class="card-label">МСК (партий)</div>
+  </div>
+  <div class="card">
+    <div class="card-value" id="stat-measurements" title="Загружается…">…</div>
+    <div class="card-label">Измерений</div>
+  </div>
+  <div class="card">
+    <div class="card-value" id="stat-runs" title="Загружается…">…</div>
+    <div class="card-label">Запусков</div>
+  </div>
+  <div class="card card-sync">
+    <div class="card-value" id="sync-state">{{ "Работает" if worker and worker.alive else "Остановлена" }}</div>
+    <div class="card-label" id="sync-detail">Синхронизация</div>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-head">Состояние синхронизации</div>
+  <table class="kv">
+    <tr><td>Последний запуск</td><td id="sync-last-start">{{ worker.last_start if worker else "—" }}</td></tr>
+    <tr><td>Завершён</td><td id="sync-last-finish">{{ worker.last_finish if worker else "—" }}</td></tr>
+    <tr><td>Длительность</td><td id="sync-duration">{{ (worker.last_duration_sec ~ " с") if worker and worker.last_duration_sec else "—" }}</td></tr>
+    <tr><td>Результат последнего цикла</td>
+        <td id="sync-stats">
+          {% if worker and worker.last_stats %}
+            {% for k, v in worker.last_stats.items() %}{{ k }}: {{ v }}{% if not loop.last %}; {% endif %}{% endfor %}
+          {% else %}—{% endif %}
+        </td></tr>
+    <tr><td>Ошибка</td><td id="sync-error" class="{{ 'text-error' if worker and worker.last_error else '' }}">{{ worker.last_error if worker and worker.last_error else "—" }}</td></tr>
+    <tr><td>Почтовый лог</td><td id="mail-stats">
+      {% if mail and mail.enabled %}{{ mail.host }} ({{ mail.domain }}); отправлено: {{ mail.sent }}, ошибок: {{ mail.failed }}{% if not mail.info_enabled %}; только предупреждения и ошибки{% endif %}{% elif mail %}отключён (mail_enabled=0){% else %}—{% endif %}
+    </td></tr>
+    <tr><td>Очистка SQLite</td><td id="cleanup-info">
+      {% if worker.cleanup is defined and worker.cleanup and worker.cleanup.enabled %}
+        хранить не старше {{ worker.cleanup.retention_days }} дн.,
+        раз в {{ worker.cleanup.interval_hours }} ч;
+        {% if worker.cleanup.last and worker.cleanup.last.at %}
+          последняя: {{ worker.cleanup.last.at }}
+          {% if worker.cleanup.last.stats and worker.cleanup.last.stats.measurements_deleted %}, удалено измерений: {{ worker.cleanup.last.stats.measurements_deleted }}{% endif %}
+          {% if worker.cleanup.last.stats and worker.cleanup.last.stats.dirs_removed %}, каталогов: {{ worker.cleanup.last.stats.dirs_removed | length }}{% endif %}
+        {% else %}ещё не выполнялась{% endif %}
+      {% elif worker.cleanup is defined and worker.cleanup %}отключена (cleanup_enabled=0){% else %}—{% endif %}
+    </td></tr>
+    <tr><td>Сессий активных</td><td><span id="api-note">страница обновляет статус каждые 10 с</span></td></tr>
+  </table>
+</div>
+
+<div class="two-col">
+  <div class="panel">
+    <div class="panel-head">Последние МСК <a class="panel-link" href="/measurements">все измерения →</a></div>
+    <table class="table">
+      <thead><tr><th>МСК</th><th>Дата</th><th>Кол-во</th><th>SPC</th><th></th></tr></thead>
+      <tbody>
+      {% for m in recent_msk or [] %}
+        <tr>
+          <td><a href="/msk/{{ m.ID }}">{{ m.MSK_NAME }}</a></td>
+          <td>{{ m.Create_Date }}</td>
+          <td>{{ m.Count }}</td>
+          <td>{{ m.SPC_NAME }}</td>
+          <td></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5" class="empty">Нет данных</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="panel">
+    <div class="panel-head">Последние события <a class="panel-link" href="/log">весь журнал →</a></div>
+    <table class="table">
+      <thead><tr><th>Дата</th><th>Сообщение</th><th>IP</th></tr></thead>
+      <tbody>
+      {% for r in recent_log or [] %}
+        <tr>
+          <td class="nowrap">{{ r.Date }}</td>
+          <td>{{ r.Message }}</td>
+          <td>{{ r.IP }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="3" class="empty">Нет событий</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+// Счётчики «Обзора» загружаются асинхронно после отрисовки страницы:
+// пока значения не получены, видны «…»; при ошибке — «—».
+async function loadStats() {
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  try {
+    const r = await fetch('/api/stats');
+    const s = await r.json();
+    if (r.ok && s.ok) {
+      set('stat-msk', s.msk);
+      set('stat-measurements', s.measurements);
+      set('stat-runs', s.runs);
+    } else {
+      set('stat-msk', '—'); set('stat-measurements', '—'); set('stat-runs', '—');
+    }
+  } catch (e) {
+    set('stat-msk', '—'); set('stat-measurements', '—'); set('stat-runs', '—');
+  }
+}
+loadStats();
+
+async function refreshStatus() {
+  try {
+    const r = await fetch('/api/status');
+    if (!r.ok) return;
+    const s = await r.json();
+    const w = s.worker || {};
+    const st = document.getElementById('sync-state');
+    if (st) st.textContent = w.running_now ? 'Выполняется' : (w.alive ? 'Работает' : 'Остановлена');
+    const d = document.getElementById('sync-detail');
+    if (d && w.alive) {
+      d.textContent = 'Синхронизация; циклов: ' + (w.scan_count || 0) +
+        (w.next_run_in !== null && w.next_run_in !== undefined ? '; следующий через ' + w.next_run_in + ' с' : '');
+    }
+    const set = (id, v) => { const el = document.getElementById(id); if (el && v !== null && v !== undefined) el.textContent = v; };
+    set('sync-last-start', w.last_start);
+    set('sync-last-finish', w.last_finish);
+    if (w.last_duration_sec) set('sync-duration', w.last_duration_sec + ' с');
+    if (w.last_stats && Object.keys(w.last_stats).length) {
+      set('sync-stats', Object.entries(w.last_stats).map(([k, v]) => k + ': ' + v).join('; '));
+    }
+    if (w.last_error) {
+      const er = document.getElementById('sync-error');
+      if (er) { er.textContent = w.last_error; er.classList.add('text-error'); }
+    }
+    const m = s.mail || {};
+    set('mail-stats', m.enabled ? (m.host + ' (' + m.domain + '); отправлено: ' + m.sent + ', ошибок: ' + m.failed + (m.info_enabled ? '' : '; только предупреждения и ошибки')) : 'отключён (mail_enabled=0)');
+    const c = w.cleanup || {};
+    let cleanupText = '—';
+    if (c.enabled === false) cleanupText = 'отключена (cleanup_enabled=0)';
+    else if (c.enabled) {
+      cleanupText = 'хранить не старше ' + (c.retention_days || 15) + ' дн., раз в ' + (c.interval_hours || 24) + ' ч;';
+      const cl = c.last || {};
+      if (cl.at) {
+        cleanupText += ' последняя: ' + cl.at;
+        const st = cl.stats || {};
+        if (st.measurements_deleted) cleanupText += ', удалено измерений: ' + st.measurements_deleted;
+        if (st.dirs_removed && st.dirs_removed.length) cleanupText += ', каталогов: ' + st.dirs_removed.length;
+        if (cl.error) cleanupText += ', ошибка: ' + cl.error;
+      } else {
+        cleanupText += ' ещё не выполнялась';
+      }
+    }
+    set('cleanup-info', cleanupText);
+  } catch (e) { /* сервер недоступен — пропускаем */ }
+}
+setInterval(refreshStatus, 10000);
+</script>
+{% endblock %}

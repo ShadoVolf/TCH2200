@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Рабочие файлы синхронизации
+sync_state.json
+sync_state.json.tmp
+
+# IDE
+.idea/
+.vscode/
+
+# Логи
+*.log
+/build
+dist/to_mysql_web.exe

@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}МСК {{ msk.MSK_NAME if msk else "" }}{% endblock %}
+{% block content %}
+{% if msk %}
+<div class="page-head">
+  <h1>МСК {{ msk.MSK_NAME }} <span class="muted">партия {{ msk.Batch_ID }}, {{ msk.Create_Date }}</span></h1>
+  <div class="head-actions">
+    <a class="btn btn-ghost" href="/measurements?msk={{ msk.MSK_NAME }}&batch={{ msk.Batch_ID }}">Измерения этой партии</a>
+    <a class="btn btn-ghost" href="/">← К обзору</a>
+  </div>
+</div>
+
+<div class="cards">
+  <div class="card"><div class="card-value">{{ msk.Count }}</div><div class="card-label">Резонаторов (item)</div></div>
+  <div class="card"><div class="card-value">{{ msk.REF_F if msk.REF_F is not none else "—" }}</div><div class="card-label">REF_F</div></div>
+  <div class="card"><div class="card-value">{{ msk.POWER if msk.POWER is not none else "—" }}</div><div class="card-label">POWER</div></div>
+  <div class="card"><div class="card-value">{{ msk.POWER_R if msk.POWER_R is not none else "—" }}</div><div class="card-label">POWER_R</div></div>
+  <div class="card"><div class="card-value">{{ msk.REF_CL if msk.REF_CL is not none else "—" }}</div><div class="card-label">REF_CL</div></div>
+</div>
+
+<div class="panel">
+  <div class="panel-head">SPC: {{ msk.SPC_NAME or "—" }}</div>
+  <table class="table table-compact">
+    <thead>
+      <tr><th>Запуск</th><th>Начало</th><th>Конец</th><th>Длит., с</th><th>Состояние</th><th>Допуск</th><th>Power</th><th>Режим</th><th>Измерений</th></tr>
+    </thead>
+    <tbody>
+      {% for r in runs %}
+      <tr>
+        <td>{{ r.RunId }}</td>
+        <td class="nowrap">{{ r.StartDate or "" }}</td>
+        <td class="nowrap">{{ r.StopDate or "" }}</td>
+        <td>{{ r.Duration or "" }}</td>
+        <td>{{ r.State or "" }}</td>
+        <td>{{ r.Tolerance if r.Tolerance is not none else "" }}</td>
+        <td>{{ r.Power if r.Power is not none else "" }}</td>
+        <td>{{ r.Mode or "" }}</td>
+        <td><a href="/measurements?msk={{ msk.MSK_NAME }}&batch={{ msk.Batch_ID }}&run={{ r.RunId }}">{{ r.measurements }}</a></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="9" class="empty">Запуски не найдены</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="alert alert-error">МСК не найден</div>
+{% endif %}
+{% endblock %}

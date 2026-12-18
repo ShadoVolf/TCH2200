@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Журнал{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Журнал синхронизации <span class="muted">({{ total }})</span></h1>
+</div>
+
+<div class="panel">
+  <table class="table table-compact">
+    <thead><tr><th>#</th><th>Тип</th><th>Программа</th><th>Сообщение</th><th>Дата</th><th>IP</th></tr></thead>
+    <tbody>
+      {% for r in rows %}
+      <tr>
+        <td>{{ r.ID }}</td>
+        <td>{{ r.Type }}</td>
+        <td>{{ r.Program_ID }}</td>
+        <td>{{ r.Message }}</td>
+        <td class="nowrap">{{ r.Date }}</td>
+        <td>{{ r.IP }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="empty">Журнал пуст</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% set base_url = "/log" %}
+{% include "pager.html" %}
+{% endblock %}

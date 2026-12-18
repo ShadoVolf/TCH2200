@@ -1,0 +1,11 @@
+{% set base_url = "/measurements" %}
+{% set extra = "" %}
+<nav class="pager">
+  {% if page > 1 %}
+  <a class="btn btn-ghost btn-small" href="{{ base_url }}?page={{ page - 1 }}&per_page={{ per_page }}{{ extra }}">← Назад</a>
+  {% endif %}
+  <span class="pager-info">Страница {{ page }} из {{ pages }}</span>
+  {% if page < pages %}
+  <a class="btn btn-ghost btn-small" href="{{ base_url }}?page={{ page + 1 }}&per_page={{ per_page }}{{ extra }}">Вперёд →</a>
+  {% endif %}
+</nav>
