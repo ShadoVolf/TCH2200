@@ -14,6 +14,7 @@
 | `password` | — | пароль БД |
 | `database` | `coordinator` | имя базы |
 | `charset` | `cp1251` | кодировка соединения |
+| `port` | `3306` | порт MySQL (задаётся и из вкладки «Настройки» веб-интерфейса) |
 | `serial` / `SERIAL` | `004` | серийный номер установки (таблица `machines`) |
 
 ## Синхронизация измерений
@@ -23,9 +24,19 @@
 | `sqlite_timeout` | `3` | сек. ожидания блокировки SQLite (чтение — read-only; запись при очистке) |
 | `sync_state_file` | `sync_state.json` | кэш обработанных файлов (путь → [mtime, size, 'ok']) |
 | `data_path` | `E:\ТЧХ2200` | запасной каталог данных, если `RunFileDirectory` не задан в MySQL-настройках |
+| `run_file_directory` | — | локальное зеркало папки данных (`RunFileDirectory`): используется, если параметра нет в `program_options_service`; пишется вкладкой «Настройки» |
+| `options_file_directory` | — | локальное зеркало папки конфигурации (`OptionsFileDirectory`): аналогично |
 
 Интервал цикла берётся из настроек станции в MySQL (параметр `Time`,
 сек; по умолчанию 60).
+
+Папки синхронизации меняются во вкладке «Настройки»
+([web_interface.md](web_interface.md)) веб-интерфейса: значения
+сохраняются и на сервере (`program_options_service` — параметры
+`RunFileDirectory` / `OptionsFileDirectory`), и локально в `settings.cfg`
+(зеркало `run_file_directory` / `options_file_directory`); применяется
+цепочка: значение из БД → локальное зеркало → `data_path` → значение
+по умолчанию.
 
 ## Веб-интерфейс и общая сеть
 
@@ -53,13 +64,17 @@
 | `mail_max_per_minute` | `30` | максимум писем в минуту (защита сервера от шторма, сверх — отброс) |
 | `mail_retry_cache` | `100` | писем, удерживаемых при сбоях SMTP (потом отброс) |
 | `mail_retry_log_seconds` | `300` | период WARNING о недоступности SMTP, сек |
+| `mail_info_enabled` | `0` | отправлять INFO-письма (вход, новые данные, запуск/остановка). По умолчанию почта — только предупреждения и ошибки |
 
-Письма уходят в служебные ящики по уровню: INFO — только явные события
-(`mail.info(...)`: вход в веб-интерфейс, новые данные, запуск/остановка
-синхронизации) → `app_log@<mail_domain>`, WARNING → `app_warning@…`,
-ERROR/CRITICAL → `app_error@…`. Поток INFO-записей консоли (HTTP-лог,
-пошаговый лог входа, SQL-лог) в почту **не** пересылается — иначе лимит
-`mail_max_per_minute` исчерпывается на каждом входе.
+Письма уходят в служебные ящики по уровню: WARNING → `app_warning@…`,
+ERROR/CRITICAL → `app_error@…`. INFO-письма (вход в веб-интерфейс,
+новые данные, запуск/остановка синхронизации) по умолчанию **не
+отправляются** — на почтовый сервер уходят только предупреждения и
+ошибки; при необходимости INFO включается ключом `mail_info_enabled=1`
+(тогда INFO → `app_log@<mail_domain>`). Поток INFO-записей консоли
+(HTTP-лог, пошаговый лог входа, SQL-лог) в почту **не** пересылается
+никогда — иначе лимит `mail_max_per_minute` исчерпывается на каждом
+входе.
 
 ## SQL-лог в консоли (диагностика)
 
@@ -108,6 +123,7 @@ user=tch2200
 password=********
 database=coordinator
 charset=cp1251
+port=3306
 serial=004
 web_enabled=1
 web_host=0.0.0.0
@@ -120,6 +136,9 @@ mail_password=
 mail_domain=plant.local
 mail_from=tch2200
 mail_timeout=10
+mail_info_enabled=0
+run_file_directory=
+options_file_directory=
 auth_users_table=пользователи
 auth_roles_table=users_roles_id
 auth_admin_role=Администратор
