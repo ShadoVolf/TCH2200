@@ -613,6 +613,8 @@ def get_machine_ip_by_serial(mysql_conn, serial):
     row = cursor.fetchone()
     cursor.close()
     return row[0] if row else None
+
+
 # -----------------------------------------------------------------
 
 
@@ -920,6 +922,8 @@ def _run_retention_cleanup(config, settings, file_state, state_file,
 def main():
     config = read_or_create_settings('settings.cfg')
     sql_config = {k: config[k] for k in ['host', 'user', 'password', 'database', 'charset']}
+    # порт MySQL из settings.cfg (по умолчанию 3306)
+    sql_config['port'] = get_int(config, 'port', 3306) or 3306
     serial = config['serial']
 
     # таймаут чтения SQLite и кэш обработанных файлов
@@ -932,7 +936,7 @@ def main():
     if mail is not None:
         logging.getLogger().addHandler(MailLoggingHandler(mail, level=logging.WARNING))
     # SQL-запросы в консоль до выполнения (диагностика «зависших» запросов)
-    set_sql_log(get_bool(config, "sql_log_enabled", True))
+    set_sql_log(get_bool(config, 'sql_log_enabled', True))
 
     try:
         mysql_conn = sql_logging.wrap_connection(mysql.connector.connect(**sql_config))
@@ -946,14 +950,21 @@ def main():
         settings = load_settings(mysql_conn, serial)
 
 
-        root_path = settings.get('RunFileDirectory')
+        root_path = str(settings.get('RunFileDirectory') or '').strip()
 
 
+        if not root_path:
+            # локальное зеркало из settings.cfg (вкладка «Настройки» веба)
+            root_path = str(config.get('run_file_directory') or '').strip()
         if not root_path:
             root_path = config.get('data_path', r"E:\ТЧХ2200")
             logger.info(f"Директория с данными (по умолчанию/из конфига): {root_path}")
         else:
             logger.info(f"Директория с данными взята из настроек: {root_path}")
+
+        # папка конфигурации: локальное зеркало, если в БД не задана
+        if not str(settings.get('OptionsFileDirectory') or '').strip():
+            settings['OptionsFileDirectory'] = str(config.get('options_file_directory') or '')
 
         machine_id = get_machine_id_by_serial(mysql_conn, serial)
         if machine_id is None:
