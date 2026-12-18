@@ -48,7 +48,7 @@
         </td></tr>
     <tr><td>Ошибка</td><td id="sync-error" class="{{ 'text-error' if worker and worker.last_error else '' }}">{{ worker.last_error if worker and worker.last_error else "—" }}</td></tr>
     <tr><td>Почтовый лог</td><td id="mail-stats">
-      {% if mail and mail.enabled %}{{ mail.host }} ({{ mail.domain }}); отправлено: {{ mail.sent }}, ошибок: {{ mail.failed }}{% elif mail %}отключён (mail_enabled=0){% else %}—{% endif %}
+      {% if mail and mail.enabled %}{{ mail.host }} ({{ mail.domain }}); отправлено: {{ mail.sent }}, ошибок: {{ mail.failed }}{% if not mail.info_enabled %}; только предупреждения и ошибки{% endif %}{% elif mail %}отключён (mail_enabled=0){% else %}—{% endif %}
     </td></tr>
     <tr><td>Очистка SQLite</td><td id="cleanup-info">
       {% if worker.cleanup is defined and worker.cleanup and worker.cleanup.enabled %}
@@ -151,7 +151,7 @@ async function refreshStatus() {
       if (er) { er.textContent = w.last_error; er.classList.add('text-error'); }
     }
     const m = s.mail || {};
-    set('mail-stats', m.enabled ? (m.host + ' (' + m.domain + '); отправлено: ' + m.sent + ', ошибок: ' + m.failed) : 'отключён (mail_enabled=0)');
+    set('mail-stats', m.enabled ? (m.host + ' (' + m.domain + '); отправлено: ' + m.sent + ', ошибок: ' + m.failed + (m.info_enabled ? '' : '; только предупреждения и ошибки')) : 'отключён (mail_enabled=0)');
     const c = w.cleanup || {};
     let cleanupText = '—';
     if (c.enabled === false) cleanupText = 'отключена (cleanup_enabled=0)';
