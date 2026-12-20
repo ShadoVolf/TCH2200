@@ -266,6 +266,9 @@ def create_mysql_tables_if_not_exist(mysql_conn, migrate_pk=False):
                         PalletName VARCHAR(255),
                         FileName VARCHAR(255),
                         ReferenceFrequency DOUBLE,
+                        -- связка с files: DashBoard и внешние читатели
+                        -- сопоставляют измерения с файлом по File_ID
+                        File_ID INTEGER(11) DEFAULT NULL,
                         PRIMARY KEY (msk_name, batch_id, RunId, TimeStamp, serial)
                     ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
                 """)
@@ -322,7 +325,8 @@ def create_mysql_tables_if_not_exist(mysql_conn, migrate_pk=False):
             'ThermalProfileName': 'VARCHAR(255)',
             'PalletName': 'VARCHAR(255)',
             'FileName': 'VARCHAR(255)',
-            'ReferenceFrequency': 'DOUBLE'
+            'ReferenceFrequency': 'DOUBLE',
+            'File_ID': 'INTEGER(11)'
         }
         for col_name, col_type in new_columns.items():
             if not column_exists(cursor, 'tch2200_measurement_data', col_name):
@@ -564,6 +568,28 @@ def insert_measurements_batch(mysql_conn, measurements, msk_stats):
 
 
 # ---------- Функции для работы с files и saunders ----------
+def backfill_measurement_file_id(mysql_conn, file_id, msk_name, run_id):
+    """Проставляет File_ID в уже записанные измерения запуска.
+
+    Измерения, перенесённые до появления простановки File_ID, остаются
+    с NULL: читатели (DashBoard), сопоставляющие измерения с файлом по
+    File_ID, их не видят. UPDATE ограничен ключом запуска (msk_name+RunId,
+    префикс PK) и заполняет только NULL — идемпотентен и дёшев при повторе.
+    """
+    cursor = mysql_conn.cursor()
+    try:
+        cursor.execute(
+            "UPDATE tch2200_measurement_data SET File_ID = %s "
+            "WHERE msk_name = %s AND RunId = %s AND File_ID IS NULL",
+            (file_id, msk_name, run_id))
+        updated = cursor.rowcount
+        if updated:
+            logger.info(f"File_ID={file_id} проставлен {updated} измерениям "
+                        f"(msk={msk_name}, RunId={run_id})")
+    finally:
+        cursor.close()
+
+
 def file_exists(mysql_conn, name, program_id):
     cursor = mysql_conn.cursor()
     cursor.execute("SELECT ID FROM files WHERE Name = %s AND ProgramID = %s", (name, program_id))
@@ -786,6 +812,7 @@ def _process_msk_directory(mysql_conn, dir_path, item, options_id, machine_id,
         dir_global['item_run'] = dir_global.get('item_run', 0) + inserted_runs
 
         # Создание записей в files и saunders для каждого уникального запуска
+        run_file_ids = {}
         for run in unique_runs:
             run_id = run['RunId']
             size = run_measurements_count.get(run_id, 0)
@@ -795,6 +822,7 @@ def _process_msk_directory(mysql_conn, dir_path, item, options_id, machine_id,
             name = f"{msk_name}_{run_id}.db"
             existing_file_id = file_exists(mysql_conn, name, options_id)
             if existing_file_id:
+                run_file_ids[run_id] = existing_file_id
                 # files уже есть, а связанная запись saunders могла не
                 # вставиться при сбое прошлого цикла (вставки не
                 # идемпотентны) — восстанавливаем, иначе она потеряна
@@ -810,6 +838,7 @@ def _process_msk_directory(mysql_conn, dir_path, item, options_id, machine_id,
                 continue
             # Вставка в files
             file_id = insert_file_record(mysql_conn, name, size, options_id, machine_id)
+            run_file_ids[run_id] = file_id
             dir_global['files_inserted'] += 1
             # Вставка в saunders с текущей датой и временем
             current_date = datetime.datetime.now().strftime("%d.%m.%y %H:%M")
@@ -822,10 +851,22 @@ def _process_msk_directory(mysql_conn, dir_path, item, options_id, machine_id,
             agg['saunders'] = agg.get('saunders', 0) + 1
 
     if all_measurements:
+        # Проставляем File_ID новым измерениям: sync переносит измерения без
+        # привязки к files, а читатели (DashBoard) сопоставляют измерения с
+        # файлом по File_ID (запись files создаётся для имени
+        # msk_name_RunId.db этого же запуска)
+        for meas in all_measurements:
+            file_id = run_file_ids.get(meas.get('RunId'))
+            if file_id is not None:
+                meas['File_ID'] = file_id
         for i in range(0, len(all_measurements), BATCH_SIZE):
             batch_meas = all_measurements[i:i+BATCH_SIZE]
             inserted_meas = insert_measurements_batch(mysql_conn, batch_meas, dir_msk)
             dir_global['measurements'] = dir_global.get('measurements', 0) + inserted_meas
+        # Измерения, записанные прежними циклами (до простановки File_ID) —
+        # заполняем NULL-значения для запусков этого каталога
+        for run_id, file_id in run_file_ids.items():
+            backfill_measurement_file_id(mysql_conn, file_id, msk_name, run_id)
 
     # один commit на каталог вместо commit на каждую запись
     mysql_conn.commit()
