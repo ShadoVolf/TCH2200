@@ -15,3 +15,6 @@ sync_state.json.tmp
 *.log
 /build
 dist/to_mysql_web.exe
+
+# Скриншоты экрана TCH2200 (screen_sync.py, отдельная папка истории)
+/screenshots/
