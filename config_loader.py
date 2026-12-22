@@ -54,6 +54,15 @@ DEFAULT_CONFIG = {
     # используется, когда в program_options_service параметр не задан) ---
     'run_file_directory': '',    # каталог данных партий (RunFileDirectory)
     'options_file_directory': '',  # каталог конфигурационной базы (OptionsFileDirectory)
+    'setup_file_directory': '',   # каталог файлов настройки (SetupFileDirectory, страница «Файлы»)
+    # --- Скриншоты экрана TCH2200 (screen_sync.py) ---
+    'screenshot_enabled': '1',       # включить цикл скриншотов
+    'screenshot_directory': '',       # папка истории скриншотов (ScreenShotDirectory; по умолчанию screenshots/TCH2200 — отдельно от W2200)
+    'screenshot_interval_min': '5',  # период цикла (минуты; ScreenShotIntervalMin)
+    'screenshot_temp_dt': '30',      # допуск |Set-Actual| в десятых °C (TCH2200TempDT; 30 = 3.0 °C)
+    'screenshot_warn_time_min': '10',  # минут вне допуска до WARNING (TCH2200WarnTimeMin)
+    'screenshot_error_time_min': '30',  # минут вне допуска до ERROR (TCH2200ErrorTimeMin)
+    'screenshot_retention_days': '7',  # хранение скриншотов и строк статуса (дней; ScreenShotRetentionDays)
     # --- Очистка SQLite-данных старше N дней (retention) ---
     'cleanup_enabled': '1',          # включить автоматическую очистку
     'cleanup_retention_days': '15',  # хранить данные не старше 15 дней
