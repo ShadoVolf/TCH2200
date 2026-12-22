@@ -28,6 +28,10 @@
     <div class="card-value" id="stat-runs" title="Загружается…">…</div>
     <div class="card-label">Запусков</div>
   </div>
+  <div class="card">
+    <div class="card-value" id="cam-state">{% if screen and screen.chambers %}{{ 'Работает' if screen.chambers[0].Status == 'RUN' else 'Стоит' }}{% else %}—{% endif %}</div>
+    <div class="card-label">Камера (скриншоты)</div>
+  </div>
   <div class="card card-sync">
     <div class="card-value" id="sync-state">{{ "Работает" if worker and worker.alive else "Остановлена" }}</div>
     <div class="card-label" id="sync-detail">Синхронизация</div>
@@ -140,6 +144,22 @@ async function refreshStatus() {
         (w.next_run_in !== null && w.next_run_in !== undefined ? '; следующий через ' + w.next_run_in + ' с' : '');
     }
     const set = (id, v) => { const el = document.getElementById(id); if (el && v !== null && v !== undefined) el.textContent = v; };
+    // камера (скриншоты): как у W2200 — «N из M» + предупреждения/ошибки
+    const sc = s.screen || {};
+    const camEl = document.getElementById('cam-state');
+    if (camEl) {
+      const chambers = sc.chambers || [];
+      if (!sc.alive) {
+        camEl.textContent = '—';
+      } else if (chambers.length) {
+        const c = chambers[0];
+        camEl.textContent = c.Status === 'RUN' ? 'Работает' : (c.Status === 'STOP' ? 'Стоит' : 'Нет данных');
+        if (c.Alarm === 'ERROR') camEl.textContent += ' (!)';
+        else if (c.Alarm === 'WARNING') camEl.textContent += ' (?)';
+      } else {
+        camEl.textContent = 'Нет данных';
+      }
+    }
     set('sync-last-start', w.last_start);
     set('sync-last-finish', w.last_finish);
     if (w.last_duration_sec) set('sync-duration', w.last_duration_sec + ' с');

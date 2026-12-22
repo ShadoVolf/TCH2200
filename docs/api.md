@@ -55,6 +55,18 @@ curl -s -b cookies.txt http://192.168.1.10:8000/api/status
   "mail": {"enabled": true, "host": "127.0.0.1:8025",
            "domain": "example.local", "queued": 0, "sent": 42,
            "failed": 0, "dropped": 0, "deduped": 3},
+  "screen": {
+    "alive": true, "running_now": false, "interval_min": 5,
+    "directory": "screenshots/TCH2200", "retention_days": 7,
+    "last_cycle": "22.12.26 12:00:03",
+    "chambers": [{"Camera": "1", "Status": "RUN", "Set": "-5.00",
+                   "Actual": "-4.99", "SetTemp": -5.0, "ActualTemp": -4.99,
+                   "Alarm": "OK", "DateTime": "22.12.26 12:00:03"}],
+    "has_shot": true, "last_shot_time": "22.12.26 12:00:03",
+    "last_shot_kb": 214, "last_status_note": "отправлено (камера 1: RUN)",
+    "last_shot_note": "отправлен (214 КБ)", "last_error": null,
+    "cycle_count": 42, "next_run_in": 237
+  },
   "sessions": {"count": 2}
 }
 ```
@@ -62,6 +74,9 @@ curl -s -b cookies.txt http://192.168.1.10:8000/api/status
 Поля `worker.last_stats` — ненулевые счётчики последнего цикла
 (`msk_id_inserted`, `item_run`, `measurements`, `files_inserted`,
 `saunders_inserted`, `skipped_files`). При `--no-sync` `worker` —
+`{"alive": false}`. Раздел `screen` — статус цикла скриншотов
+(`screen_sync.py`, см. [docs/screenshots.md](screenshots.md)); при
+отключённом цикле (`--no-screenshots` / `screenshot_enabled=0`) —
 `{"alive": false}`.
 
 ## POST /sync/now
@@ -78,6 +93,35 @@ curl -s -b cookies.txt -X POST http://192.168.1.10:8000/sync/now -o /dev/null -w
 | 302 | принято, цикл запустится сразу |
 | 403 | не администратор |
 | 409 | фоновая синхронизация не запущена (`--no-sync`) |
+
+## POST /screen/now
+
+Немедленный цикл скриншотов. **Только Администратор** (иначе `403`).
+
+```bash
+curl -s -b cookies.txt -X POST http://192.168.1.10:8000/screen/now -o /dev/null -w "%{http_code}"
+# 302 (редирект на «Камера»)
+```
+
+| Код | Причина |
+|-----|---------|
+| 302 | принято, цикл скриншотов запустится сразу |
+| 403 | не администратор |
+| 409 | цикл скриншотов не запущен (`--no-screenshots` / `screenshot_enabled=0`) |
+
+## GET /screen/shot.png
+
+Последний аннотированный скриншот экрана установки (PNG, без кэша;
+после перезапуска веб-интерфейса берётся из MySQL `tch2200_screen_shot`).
+
+```bash
+curl -s -b cookies.txt http://192.168.1.10:8000/screen/shot.png -o shot.png
+```
+
+| Код | Причина |
+|-----|---------|
+| 200 | PNG-файл |
+| 404 | скриншот ещё не снят |
 
 ## POST /cleanup/now
 
@@ -112,7 +156,10 @@ curl -s -b cookies.txt http://192.168.1.10:8000/logout -o /dev/null -w "%{http_c
 `GET /` (Обзор), `GET /measurements` (параметры `msk`, `batch`, `run`,
 `date_from`, `date_to`, `page`, `per_page`),
 `GET /measurements/export.csv` (те же фильтры),
-`GET /runs`, `GET /msk/{id}`, `GET /log` (`page`) — все требуют сессию;
+`GET /runs`, `GET /msk/{id}`, `GET /log` (`page`),
+`GET /screen` (Камера: `screen_sync.py`),
+`GET /files` (Файлы `SetupFileDirectory`: `filter`, `offset`, `upmsg`),
+`GET /files/download?name=<имя>` — все требуют сессию;
 без неё — `302` на `/login?next=<path>`.
 
 ## Коды ошибок
