@@ -15,11 +15,17 @@
   скриншотам W2200): имя файла TCH2200_<серийный>_<дата>_<время>.png
   (у W2200 — W2200_<серийный>_...png), папка настраивается параметром
   ScreenShotDirectory;
-* отражение на сервере такое же, как у W2200 (сервлет UploadScreenShot):
-  строки статуса камеры пишутся в MySQL tch2200_screen_status
-  (Camera/Status/Set/Actual/SetTemp/ActualTemp/Alarm/DateTime — те же
-  поля, что клиент W2200 отправляет на сервер), а последний
-  аннотированный скриншот — в tch2200_screen_shot (PNG, MEDIUMBLOB);
+* отражение на сервере — ТАБЛИЦЫ W2200, как у JavaSync_New / Main
+  (ветки fix/setup-m-type-web-deferred-start и fix/setup-table-oom-w2200-serial):
+  строки статуса камеры пишутся в MySQL w2200_status (Program_ID, IP,
+  Camera, Status, Set/Actual, SetTemp/ActualTemp, Alarm, DateTime,
+  ServerTime — те же поля, что клиент W2200 отправляет на сервлет
+  UploadScreenShot), метаданные каждого скриншота — в w2200_screens
+  (FileName, Size, HasWarning/HasError), а последний текущий скрин —
+  в НОВУЮ таблицу w2200_last_screen: название файла (FileName) и
+  картинка (PNG, MEDIUMBLOB). Последний скрин в БД пишут ОБА типа
+  синхронизации: клиент JavaSync — на сервер через сервлет, TCH2200 —
+  напрямую в MySQL; Main читает скрины из таблицы (w2200Shot.jsp);
 * контроль выхода на температуру: если |Set - Actual| > dt дольше
   deltaTime — WARNING, дольше ErrorTime — ERROR (почта app_warning /
   app_error, как SendError у JavaSync); повторы — не чаще раза в 30 мин.
@@ -58,6 +64,20 @@ CAMERA_NO = 1
 
 #: папка скриншотов по умолчанию — отдельная от W2200 (см. docstring)
 DEFAULT_SCREENSHOT_DIRNAME = "TCH2200"
+
+#: Таблицы серверного отражения — те же, что у W2200 (JavaSync_New
+#: отправляет на сервлет UploadScreenShot -> Main пишет в MySQL).
+#: Раньше использовались tch2200_screen_status / tch2200_screen_shot —
+#: с 2026-12-28 запись ведётся в таблицы W2200, как в JavaSync_New и Main
+#: (ветки fix/setup-m-type-web-deferred-start / fix/setup-table-oom-w2200-serial).
+TABLE_STATUS = "w2200_status"
+#: журнал скриншотов (метаданные: имя файла, размер, тревоги)
+TABLE_SCREENS = "w2200_screens"
+#: НОВАЯ таблица последнего текущего скрина установки: название файла
+#: (FileName) + картинка (ScreenShot, PNG в MEDIUMBLOB). Пишется ОБИМИ
+#: типами синхронизации (JavaSync через сервлет на сервере, TCH2200 —
+#: напрямую), читается Main'ом (w2200Shot.jsp — скрин из таблицы).
+TABLE_LAST_SCREEN = "w2200_last_screen"
 
 # ------------------------------------------------------------------
 #  Шаблоны глифов статус-бара «ТНХ 2200» (шрифт полей ~5x9).
@@ -544,48 +564,71 @@ class TCH2200ScreenAnalyzer:
 
 
 def build_status_tables(mysql_conn) -> None:
-    """Создаёт таблицы серверного отражения (как UploadScreenShot у W2200).
+    """Создаёт таблицы серверного отражения — те же, что у W2200.
 
-    tch2200_screen_status — история статуса камеры (те же поля, что
-    клиент W2200 отправляет на сервлет); tch2200_screen_shot — последний
-    аннотированный скриншот (PNG) для модуля состояния на сервере.
+    Как в JavaSync_New / Main (таблицы W2200_status / W2200_sreens,
+    миграция Main sql/2026-12-21_w2200_status_screens.sql):
+    w2200_status — история статуса камеры (те же поля, что клиент W2200
+    отправляет на сервлет UploadScreenShot); w2200_screens — журнал
+    скриншотов (метаданные: имя файла, размер, тревоги); плюс НОВАЯ
+    таблица w2200_last_screen — последний текущий скрин установки
+    (название файла + PNG в MEDIUMBLOB), её пишут оба типа синхронизации.
+    Если таблицы уже созданы сервером Main — CREATE IF NOT EXISTS пропустит.
+    Прежние таблицы tch2200_screen_status / tch2200_screen_shot больше
+    не создаются и не пишутся (старые данные остаются, таблицы можно
+    удалить вручную после проверки новых таблиц).
     """
     cursor = mysql_conn.cursor()
     try:
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS tch2200_screen_status (
-                ID INT NOT NULL AUTO_INCREMENT,
-                machine_serial VARCHAR(50) NOT NULL,
-                Camera INT NOT NULL DEFAULT 1,
-                Status VARCHAR(10) NOT NULL,
-                SetVal VARCHAR(16) NULL,
-                Actual VARCHAR(16) NULL,
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS {TABLE_STATUS} (
+                ID INTEGER(11) NOT NULL AUTO_INCREMENT,
+                Program_ID VARCHAR(20) NULL,
+                IP CHAR(30) NULL,
+                Camera INTEGER(2) NULL,
+                Status VARCHAR(10) NULL,
+                `Set` VARCHAR(20) NULL,
+                Actual VARCHAR(20) NULL,
                 SetTemp DOUBLE NULL,
                 ActualTemp DOUBLE NULL,
-                Alarm VARCHAR(10) NOT NULL DEFAULT 'OK',
-                DateTime DATETIME NOT NULL,
-                ScreenW INT NULL,
-                ScreenH INT NULL,
-                FileName VARCHAR(160) NULL,
-                IP VARCHAR(45) NULL,
-                PRIMARY KEY (ID),
-                INDEX idx_serial_dt (machine_serial, DateTime)
-            ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
+                Alarm VARCHAR(10) NULL,
+                DateTime VARCHAR(19) NULL,
+                ServerTime VARCHAR(19) NULL,
+                PRIMARY KEY (ID)
+            ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_bulgarian_ci
         """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS tch2200_screen_shot (
-                machine_serial VARCHAR(50) NOT NULL,
-                Camera INT NOT NULL DEFAULT 1,
-                DateTime DATETIME NOT NULL,
-                FileName VARCHAR(160) NULL,
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS {TABLE_SCREENS} (
+                ID INTEGER(11) NOT NULL AUTO_INCREMENT,
+                Program_ID VARCHAR(20) NULL,
+                IP CHAR(30) NULL,
+                FileName VARCHAR(100) NULL,
+                Size INTEGER(11) NULL,
+                HasWarning VARCHAR(1) NULL,
+                HasError VARCHAR(1) NULL,
+                DateTime VARCHAR(19) NULL,
+                ServerTime VARCHAR(19) NULL,
+                PRIMARY KEY (ID)
+            ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_bulgarian_ci
+        """)
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS {TABLE_LAST_SCREEN} (
+                Program_ID VARCHAR(20) NOT NULL,
+                Serial VARCHAR(50) NULL,
+                IP CHAR(30) NULL,
+                FileName VARCHAR(100) NULL,
+                Size INTEGER(11) NULL,
                 ScreenShot MEDIUMBLOB NULL,
-                PRIMARY KEY (machine_serial, Camera)
-            ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_general_ci
+                DateTime VARCHAR(19) NULL,
+                ServerTime VARCHAR(19) NULL,
+                PRIMARY KEY (Program_ID)
+            ) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_bulgarian_ci
         """)
         mysql_conn.commit()
-        logger.info("Таблицы tch2200_screen_status / tch2200_screen_shot проверены/созданы")
+        logger.info(f"Таблицы {TABLE_STATUS} / {TABLE_SCREENS} / "
+                    f"{TABLE_LAST_SCREEN} проверены/созданы (как у W2200)")
     except MySQLError as e:
-        logger.error(f"Ошибка создания таблиц скриншотов: {e}")
+        logger.error(f"Ошибка создания таблиц серверного отражения: {e}")
         raise
     finally:
         cursor.close()
@@ -692,8 +735,8 @@ class ScreenShotWorker(threading.Thread):
         """Последний аннотированный PNG (для /screen/shot.png).
 
         После перезапуска веб-интерфейса берётся из MySQL
-        (tch2200_screen_shot) — скриншот остаётся доступен и при
-        недоступности экрана станции.
+        (w2200_last_screen — как у обоих типов синхронизации) —
+        скриншот остаётся доступен и при недоступности экрана станции.
         """
         with self.status_lock:
             if self.last_shot is not None:
@@ -705,11 +748,22 @@ class ScreenShotWorker(threading.Thread):
             if not self._ensure_mysql():
                 return None
             cursor = self.mysql_conn.cursor()
-            cursor.execute(
-                "SELECT ScreenShot FROM tch2200_screen_shot "
-                "WHERE machine_serial = %s AND Camera = %s",
-                (self.serial, CAMERA_NO))
-            row = cursor.fetchone()
+            # сначала по Program_ID (как у W2200), затем по серийному —
+            # на случай, когда program_options_id ещё не определён
+            row = None
+            pid = self._program_id()
+            if pid:
+                cursor.execute(
+                    f"SELECT ScreenShot FROM {TABLE_LAST_SCREEN} "
+                    "WHERE Program_ID = %s",
+                    (pid,))
+                row = cursor.fetchone()
+            if (not row or not row[0]) and self.serial:
+                cursor.execute(
+                    f"SELECT ScreenShot FROM {TABLE_LAST_SCREEN} "
+                    "WHERE Serial = %s",
+                    (self.serial,))
+                row = cursor.fetchone()
             cursor.close()
             if row and row[0]:
                 with self.status_lock:
@@ -890,7 +944,8 @@ class ScreenShotWorker(threading.Thread):
                 # ПО не запущено — тоже полезное состояние («нет данных»)
                 row = ChamberInfo(CAMERA_NO).status_row()
 
-            # 5) серверное отражение (MySQL): статус + последний скриншот
+            # 5) серверное отражение (MySQL): статус + журнал скриншотов
+            #    (w2200_screens) + последний текущий скрин (w2200_last_screen)
             status_note = shot_note = "локальный режим (MySQL недоступен)"
             if self._ensure_mysql():
                 if row is not None:
@@ -904,8 +959,14 @@ class ScreenShotWorker(threading.Thread):
                 else:
                     status_note = "нет данных о камере"
                 if res.annotated_png and file_name:
-                    if self._send_shot(res.annotated_png, file_name, now):
+                    ok_last = self._send_shot(res.annotated_png, file_name, now)
+                    ok_journal = self._send_screen_row(
+                        res.annotated_png, file_name, now,
+                        alarm == "WARNING", alarm == "ERROR")
+                    if ok_last:
                         shot_note = (f"отправлен ({len(res.annotated_png) // 1024} КБ)")
+                        if not ok_journal:
+                            shot_note += " (журнал w2200_screens не записан)"
                     else:
                         shot_note = "не удалось отправить"
 
@@ -1000,24 +1061,31 @@ class ScreenShotWorker(threading.Thread):
                 else "Скриншоты TCH2200: предупреждение по температуре", msg)
 
     # ---------------------------------------------------- серверное отражение
+    def _program_id(self) -> str:
+        """Program_ID записи (как ID клиента JavaSync): ID из
+        program_options_id; при его отсутствии — серийный номер."""
+        pid = self._options_id or 0
+        return str(pid) if pid else str(self.serial or "")
+
     def _send_status_row(self, row: dict, res: ScreenResult,
                          file_name: str, now: datetime.datetime) -> bool:
-        """INSERT строки статуса в tch2200_screen_status (как UploadScreenShot)."""
+        """INSERT строки статуса в w2200_status (как UploadScreenShot)."""
         try:
             cursor = self.mysql_conn.cursor()
             cursor.execute(
-                "INSERT INTO tch2200_screen_status "
-                "(machine_serial, Camera, Status, SetVal, Actual, SetTemp, "
-                "ActualTemp, Alarm, DateTime, ScreenW, ScreenH, FileName, IP) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                (self.serial, int(row.get("Camera", CAMERA_NO)),
+                f"INSERT INTO {TABLE_STATUS} "
+                "(`Program_ID`, `IP`, `Camera`, `Status`, `Set`, `Actual`, "
+                "`SetTemp`, `ActualTemp`, `Alarm`, `DateTime`, `ServerTime`) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (self._program_id(), get_local_ip(),
+                 int(row.get("Camera", CAMERA_NO)),
                  row.get("Status", "NO DATA"),
                  row.get("Set") or None, row.get("Actual") or None,
                  row.get("SetTemp") if row.get("SetTemp") != "" else None,
                  row.get("ActualTemp") if row.get("ActualTemp") != "" else None,
                  row.get("Alarm", "OK"),
                  now.strftime("%Y-%m-%d %H:%M:%S"),
-                 res.width, res.height, file_name or None, get_local_ip()))
+                 now.strftime("%Y-%m-%d %H:%M:%S")))
             self.mysql_conn.commit()
             cursor.close()
             return True
@@ -1029,19 +1097,58 @@ class ScreenShotWorker(threading.Thread):
                 pass
             return False
 
-    def _send_shot(self, png: bytes, file_name: str,
-                   now: datetime.datetime) -> bool:
-        """Последний аннотированный скриншот в tch2200_screen_shot."""
+    def _send_screen_row(self, png: bytes, file_name: str,
+                         now: datetime.datetime,
+                         has_warning: bool = False,
+                         has_error: bool = False) -> bool:
+        """INSERT метаданных скриншота в w2200_screens (как storeScreen у Main)."""
         try:
             cursor = self.mysql_conn.cursor()
             cursor.execute(
-                "INSERT INTO tch2200_screen_shot "
-                "(machine_serial, Camera, DateTime, FileName, ScreenShot) "
-                "VALUES (%s,%s,%s,%s,%s) "
-                "ON DUPLICATE KEY UPDATE DateTime=VALUES(DateTime), "
-                "FileName=VALUES(FileName), ScreenShot=VALUES(ScreenShot)",
-                (self.serial, CAMERA_NO, now.strftime("%Y-%m-%d %H:%M:%S"),
-                 file_name, png))
+                f"INSERT INTO {TABLE_SCREENS} "
+                "(`Program_ID`, `IP`, `FileName`, `Size`, `HasWarning`, "
+                "`HasError`, `DateTime`, `ServerTime`) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                (self._program_id(), get_local_ip(), file_name,
+                 len(png), "1" if has_warning else "0",
+                 "1" if has_error else "0",
+                 now.strftime("%Y-%m-%d %H:%M:%S"),
+                 now.strftime("%Y-%m-%d %H:%M:%S")))
+            self.mysql_conn.commit()
+            cursor.close()
+            return True
+        except MySQLError as e:
+            logger.error(f"Не удалось записать метаданные скриншота в MySQL: {e}")
+            try:
+                self.mysql_conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+
+    def _send_shot(self, png: bytes, file_name: str,
+                   now: datetime.datetime) -> bool:
+        """Последний текущий скрин в w2200_last_screen (имя файла + PNG).
+
+        Одна строка на установку (PRIMARY KEY Program_ID), перезапись
+        ON DUPLICATE KEY UPDATE — в БД всегда последний текущий скрин;
+        ту же таблицу пишет сервер Main для клиента JavaSync (сервлет
+        UploadScreenShot) — таблица общая для обоих типов синхронизации.
+        """
+        try:
+            cursor = self.mysql_conn.cursor()
+            cursor.execute(
+                f"INSERT INTO {TABLE_LAST_SCREEN} "
+                "(`Program_ID`, `Serial`, `IP`, `FileName`, `Size`, "
+                "`ScreenShot`, `DateTime`, `ServerTime`) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE `Serial`=VALUES(`Serial`), "
+                "`IP`=VALUES(`IP`), `FileName`=VALUES(`FileName`), "
+                "`Size`=VALUES(`Size`), `ScreenShot`=VALUES(`ScreenShot`), "
+                "`DateTime`=VALUES(`DateTime`), `ServerTime`=VALUES(`ServerTime`)",
+                (self._program_id(), self.serial, get_local_ip(), file_name,
+                 len(png), png,
+                 now.strftime("%Y-%m-%d %H:%M:%S"),
+                 now.strftime("%Y-%m-%d %H:%M:%S")))
             self.mysql_conn.commit()
             cursor.close()
             return True
@@ -1077,21 +1184,28 @@ class ScreenShotWorker(threading.Thread):
                             f"(старше {self.retention_days} дн.)")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"Очистка файлов скриншотов не удалась: {e}")
-        # строки MySQL
+        # строки MySQL (свои — по Program_ID): w2200_status и журнал
+        # w2200_screens; формат DateTime «ГГГГ-ММ-ДД ЧЧ:ММ:СС» сортируется
+        # строковым сравнением корректно
         try:
             if self._ensure_mysql():
                 cursor = self.mysql_conn.cursor()
+                pid = self._program_id()
+                cutoff = (datetime.datetime.now()
+                          - datetime.timedelta(days=self.retention_days)
+                          ).strftime("%Y-%m-%d %H:%M:%S")
                 cursor.execute(
-                    "DELETE FROM tch2200_screen_status WHERE machine_serial=%s "
-                    "AND DateTime < %s",
-                    (self.serial,
-                     (datetime.datetime.now()
-                      - datetime.timedelta(days=self.retention_days)
-                      ).strftime("%Y-%m-%d %H:%M:%S")))
+                    f"DELETE FROM {TABLE_STATUS} WHERE `Program_ID`=%s "
+                    "AND `DateTime` < %s",
+                    (pid, cutoff))
+                cursor.execute(
+                    f"DELETE FROM {TABLE_SCREENS} WHERE `Program_ID`=%s "
+                    "AND `DateTime` < %s",
+                    (pid, cutoff))
                 self.mysql_conn.commit()
                 cursor.close()
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"Очистка строк tch2200_screen_status не удалась: {e}")
+            logger.warning(f"Очистка строк {TABLE_STATUS}/{TABLE_SCREENS} не удалась: {e}")
 
     # -------------------------------------------------------------------- run
     def run(self) -> None:

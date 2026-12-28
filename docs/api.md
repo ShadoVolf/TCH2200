@@ -112,7 +112,7 @@ curl -s -b cookies.txt -X POST http://192.168.1.10:8000/screen/now -o /dev/null 
 ## GET /screen/shot.png
 
 Последний аннотированный скриншот экрана установки (PNG, без кэша;
-после перезапуска веб-интерфейса берётся из MySQL `tch2200_screen_shot`).
+после перезапуска веб-интерфейса берётся из MySQL `w2200_last_screen`).
 
 ```bash
 curl -s -b cookies.txt http://192.168.1.10:8000/screen/shot.png -o shot.png

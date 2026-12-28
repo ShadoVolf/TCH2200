@@ -1,5 +1,49 @@
 # История изменений
 
+## 2026-12-28 — статусы и скрины в таблицы W2200 + последний скрин в БД
+
+Ветка `feat/w2200-status-screens-tables` (от `feat/screen-sync-setup-files`).
+Серверное отражение цикла скриншотов переведено с собственных таблиц
+`tch2200_screen_status` / `tch2200_screen_shot` на **таблицы W2200, как у
+JavaSync_New / Main** (ветки fix/setup-m-type-web-deferred-start и
+fix/setup-table-oom-w2200-serial; миграции Main
+`sql/2026-12-21_w2200_status_screens.sql` и `sql/2026-12-28_w2200_last_screen.sql`).
+
+### Изменено
+* **Статусы камеры** пишутся в `w2200_status` (INSERT, как строки
+  UploadScreenShot у W2200): Program_ID (ID из `program_options_id`, как ID
+  клиента JavaSync; при отсутствии — серийный номер), IP, Camera, Status
+  (RUN/STOP/NO DATA), Set/Actual, SetTemp/ActualTemp, Alarm, DateTime,
+  ServerTime. Формат DateTime — «ГГГГ-ММ-ДД ЧЧ:ММ:СС» (сортируется
+  строковым сравнением, читается парсером w2200Data.jsp).
+* **Метаданные каждого скриншота** пишутся в `w2200_screens` (как storeScreen
+  у Main): Program_ID, IP, FileName, Size, HasWarning/HasError, DateTime,
+  ServerTime.
+* **Последний текущий скрин пишется в БД — НОВАЯ таблица
+  `w2200_last_screen`**: название файла (FileName) и картинка (ScreenShot,
+  PNG в MEDIUMBLOB), одна строка на установку (PRIMARY KEY Program_ID),
+  перезапись `ON DUPLICATE KEY UPDATE`. Таблица общая для ОБОИХ типов
+  синхронизации: клиент JavaSync — запись на сервере Main при приёме
+  через сервлет UploadScreenShot (`W2200Status.storeScreen`, ветка
+  fix/w2200-last-screen-from-db), TCH2200 — прямая запись в MySQL.
+  Main отдаёт скрины из этой таблицы (w2200Shot.jsp), а не с диска сервера.
+* Установка TCH2200 теперь видна в модуле «Состояние установки W2200»
+  портала Main (w2200.jsp / w2200Data.jsp): статусы камер и галерея
+  скриншотов с серийным номером, ключ Program_ID совпадает со справочником
+  Program_Options_ID.
+* `get_last_shot()` (перезапуск веб-интерфейса) читает `w2200_last_screen`
+  (сначала по Program_ID, затем по Serial).
+* Очистка retention удаляет свои строки из `w2200_status` и `w2200_screens`
+  (по Program_ID, старше ScreenShotRetentionDays), файлы — как раньше.
+* Таблицы `tch2200_screen_status` / `tch2200_screen_shot` больше не
+  создаются и не пишутся; старые данные остаются (удалить можно вручную).
+
+### Тесты
+* `tests/test_screen_sync.py`: серверное отражение — фейковое
+  MySQL-соединение проверяет SQL/параметры записи в `w2200_status`,
+  `w2200_screens`, upsert в `w2200_last_screen`, создание таблиц
+  (build_status_tables), Program_ID-фолбэк, чтение последнего скрина.
+
 ## 2026-12-22 — синхронизация скриншотов (камера 1) + страница «Файлы»
 
 Портировано с JavaSync_New (ветка web9-w2200-cam2-files-transfer:

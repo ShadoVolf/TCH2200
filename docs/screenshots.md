@@ -25,12 +25,23 @@
    `TCH2200_<серийный>_<ГГГГММДД>_ЧЧММСС>.png` (у W2200 клиент
    сохраняет `W2200_…`; папка — параметр `ScreenShotDirectory`,
    по умолчанию `screenshots/TCH2200` рядом с программой);
-5. пишет серверное отражение в MySQL (как сервлет UploadScreenShot
-   у W2200): строку статуса камеры в `tch2200_screen_status` (поля
-   Camera/Status/Set/Actual/SetTemp/ActualTemp/Alarm/DateTime — те же,
-   что клиент W2200 отправляет на сервер) и последний аннотированный
-   скриншот в `tch2200_screen_shot` (PNG, MEDIUMBLOB; одна строка на
-   камеру — обновляется); таблицы создаются автоматически;
+5. пишет серверное отражение в MySQL — **в те же таблицы W2200, что у
+   JavaSync_New / Main** (см. [database.md](database.md)):
+   * строку статуса камеры — в `w2200_status` (Program_ID, IP, Camera,
+     Status, Set/Actual, SetTemp/ActualTemp, Alarm, DateTime, ServerTime —
+     те же поля, что клиент W2200 отправляет на сервлет UploadScreenShot);
+   * метаданные скриншота — в `w2200_screens` (Program_ID, IP, FileName,
+     Size, HasWarning/HasError, DateTime, ServerTime);
+   * **последний текущий скрин** — в новую таблицу `w2200_last_screen`:
+     название файла (FileName) и картинка (ScreenShot, PNG в MEDIUMBLOB);
+     её пишут ОБА типа синхронизации — клиент JavaSync (сервлет
+     UploadScreenShot — запись на сервере Main) и TCH2200 (напрямую в
+     MySQL), а Main читает скрины из этой таблицы (w2200Shot.jsp);
+   таблицы создаются автоматически (`build_status_tables`, CREATE IF NOT
+   EXISTS — если их уже создал сервер Main, повторное создание пропускается);
+   таблицы имеют ключ Program_ID — ID из `program_options_id` (как ID
+   клиента JavaSync), серийный номер установки пишется в колонку Serial
+   таблицы `w2200_last_screen` и виден на страницах Main;
 6. контролирует выход на температуру (только работающая камера):
    `|Set − Actual| > dt` дольше `deltaTime` — WARNING, дольше
    `ErrorTime` — ERROR (почта `app_warning` / `app_error` — как
@@ -51,7 +62,7 @@
   сервер» и последний аннотированный скриншот; автообновление 30 с;
   кнопка «Снять сейчас» (Администратор, `POST /screen/now`).
 * `/screen/shot.png` — последний скриншот (PNG); после перезапуска
-  веб-интерфейса берётся из `tch2200_screen_shot`.
+  веб-интерфейса берётся из `w2200_last_screen`.
 * Карточка «Камера (скриншоты)» на «Обзоре», ключ `screen` в
   `/api/status`.
 * **«Файлы»** (`/files`) — см. ниже.
@@ -98,42 +109,77 @@
 
 ## Таблицы MySQL
 
-```sql
--- история статуса камеры (как w2200-статусы на сервере)
-CREATE TABLE IF NOT EXISTS tch2200_screen_status (
-    ID INT NOT NULL AUTO_INCREMENT,
-    machine_serial VARCHAR(50) NOT NULL,
-    Camera INT NOT NULL DEFAULT 1,
-    Status VARCHAR(10) NOT NULL,          -- RUN / STOP / NO DATA
-    SetVal VARCHAR(16) NULL,              -- текст поля Set (-5.00)
-    Actual VARCHAR(16) NULL,
-    SetTemp DOUBLE NULL,                  -- число или NULL
-    ActualTemp DOUBLE NULL,
-    Alarm VARCHAR(10) NOT NULL DEFAULT 'OK',  -- OK / WARNING / ERROR
-    DateTime DATETIME NOT NULL,
-    ScreenW INT NULL, ScreenH INT NULL,
-    FileName VARCHAR(160) NULL,
-    IP VARCHAR(45) NULL,
-    PRIMARY KEY (ID),
-    INDEX idx_serial_dt (machine_serial, DateTime)
-) ENGINE=MyISAM DEFAULT CHARSET=cp1251;
+С 2026-12-28 серверное отражение пишется в **таблицы W2200** — те же,
+что у JavaSync_New / Main (`w2200_status`, `w2200_screens`; миграция Main
+`sql/2026-12-21_w2200_status_screens.sql`), плюс новая таблица
+`w2200_last_screen` (миграция Main
+`sql/2026-12-28_w2200_last_screen.sql`). Схемы — идентичны серверным,
+поэтому установка TCH2200 видна в модуле «Состояние установки W2200»
+портала Main (w2200.jsp / w2200Data.jsp) вместе с установками W2200.
 
--- последний аннотированный скриншот (одна строка на камеру)
-CREATE TABLE IF NOT EXISTS tch2200_screen_shot (
-    machine_serial VARCHAR(50) NOT NULL,
-    Camera INT NOT NULL DEFAULT 1,
-    DateTime DATETIME NOT NULL,
-    FileName VARCHAR(160) NULL,
-    ScreenShot MEDIUMBLOB NULL,
-    PRIMARY KEY (machine_serial, Camera)
-) ENGINE=MyISAM DEFAULT CHARSET=cp1251;
+```sql
+-- журнал статуса камер (та же, что на сервере Main)
+CREATE TABLE IF NOT EXISTS w2200_status (
+    ID INTEGER(11) NOT NULL AUTO_INCREMENT,
+    Program_ID VARCHAR(20) NULL,         -- ID из program_options_id
+    IP CHAR(30) NULL,
+    Camera INTEGER(2) NULL,              -- у TCH2200 всегда 1
+    Status VARCHAR(10) NULL,             -- RUN / STOP / NO DATA
+    `Set` VARCHAR(20) NULL,             -- текст поля Set (-5.00)
+    Actual VARCHAR(20) NULL,
+    SetTemp DOUBLE NULL,                 -- число или NULL
+    ActualTemp DOUBLE NULL,
+    Alarm VARCHAR(10) NULL,              -- OK / WARNING / ERROR
+    DateTime VARCHAR(19) NULL,           -- ГГГГ-ММ-ДД ЧЧ:ММ:СС (сортируемо)
+    ServerTime VARCHAR(19) NULL,
+    PRIMARY KEY (ID)
+) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_bulgarian_ci;
+
+-- журнал скриншотов (метаданные)
+CREATE TABLE IF NOT EXISTS w2200_screens (
+    ID INTEGER(11) NOT NULL AUTO_INCREMENT,
+    Program_ID VARCHAR(20) NULL,
+    IP CHAR(30) NULL,
+    FileName VARCHAR(100) NULL,           -- TCH2200_<серийный>_<дата>_<время>.png
+    Size INTEGER(11) NULL,
+    HasWarning VARCHAR(1) NULL,           -- '1'/'0'
+    HasError VARCHAR(1) NULL,
+    DateTime VARCHAR(19) NULL,
+    ServerTime VARCHAR(19) NULL,
+    PRIMARY KEY (ID)
+) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_bulgarian_ci;
+
+-- НОВАЯ: последний текущий скрин установки (одна строка на Program_ID,
+-- обновляется) — название файла + картинка (PNG, MEDIUMBLOB).
+-- Пишется обоими типами синхронизации: JavaSync (сервер Main — запись
+-- в W2200Status.storeScreen при приёме через сервлет UploadScreenShot)
+-- и TCH2200 (прямая запись в MySQL). Main читает скрин из таблицы
+-- (w2200Shot.jsp), а не с диска сервера.
+CREATE TABLE IF NOT EXISTS w2200_last_screen (
+    Program_ID VARCHAR(20) NOT NULL,
+    Serial VARCHAR(50) NULL,             -- серийный номер установки
+    IP CHAR(30) NULL,
+    FileName VARCHAR(100) NULL,
+    Size INTEGER(11) NULL,
+    ScreenShot MEDIUMBLOB NULL,          -- аннотированный PNG
+    DateTime VARCHAR(19) NULL,
+    ServerTime VARCHAR(19) NULL,
+    PRIMARY KEY (Program_ID)
+) ENGINE=MyISAM DEFAULT CHARSET=cp1251 COLLATE=cp1251_bulgarian_ci;
 ```
+
+Прежние таблицы `tch2200_screen_status` / `tch2200_screen_shot`
+(собственная схема с machine_serial) **больше не создаются и не
+пишутся**; старые данные в них остаются и не мешают — после проверки
+новых таблиц их можно удалить вручную (`DROP TABLE ...`).
 
 ## Тесты
 
 * `tests/test_screen_sync.py` — анализ реальных скриншотов станции
   (синтетические экраны с геометрией и шаблонами глифов станции),
-  синтетические экраны, `parse_temp`, контроль температуры, очистка;
+  синтетические экраны, `parse_temp`, контроль температуры, очистка,
+  серверное отражение (SQL/параметры записи в `w2200_status` /
+  `w2200_screens` / `w2200_last_screen`);
 * `tests/test_web_files_screen.py` — страницы «Файлы» и «Камера»,
   скачивание/загрузка, права, белые списки.
 

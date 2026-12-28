@@ -262,3 +262,158 @@ def test_status_reflects_worker_state():
     assert st["cycle_count"] == 0
     assert st["chambers"] == []
     assert st["has_shot"] is False
+
+
+# ------------------------------------------ серверное отражение: таблицы W2200
+# С 2026-12-28 статусы и скрины пишутся в те же таблицы, что у JavaSync_New /
+# Main: w2200_status (статусы), w2200_screens (журнал скриншотов) и НОВАЯ
+# w2200_last_screen (последний текущий скрин: имя файла + картинка).
+from screen_sync import (build_status_tables, TABLE_STATUS, TABLE_SCREENS,  # noqa: E402
+                          TABLE_LAST_SCREEN, ScreenResult)
+
+
+class _FakeCursor:
+    """Курсор-запись: сохраняет SQL и параметры, fetchone — из fake-соединения."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, sql, params=None):
+        self.conn.sqls.append(" ".join(sql.split()))
+        self.conn.params.append(params)
+
+    def fetchone(self):
+        return self.conn.row
+
+    def close(self):
+        pass
+
+
+class _FakeMysql:
+    """Соединение-запись для проверки SQL серверного отражения."""
+
+    def __init__(self, row=None):
+        self.sqls = []
+        self.params = []
+        self.row = row
+        self.commits = 0
+
+    def cursor(self):
+        return _FakeCursor(self)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        pass
+
+    def is_connected(self):
+        return True
+
+
+_NOW = datetime.datetime(2026, 12, 28, 12, 30, 0)
+
+
+def _w2200_worker():
+    w = _worker()
+    w._options_id = 17
+    w.mysql_conn = _FakeMysql()
+    return w
+
+
+def test_table_names_are_w2200():
+    """Таблицы отражения — таблицы W2200, как в JavaSync_New / Main."""
+    assert TABLE_STATUS == "w2200_status"
+    assert TABLE_SCREENS == "w2200_screens"
+    assert TABLE_LAST_SCREEN == "w2200_last_screen"
+
+
+def test_build_status_tables_creates_w2200_tables():
+    """Создаются w2200_status / w2200_screens / w2200_last_screen."""
+    conn = _FakeMysql()
+    build_status_tables(conn)
+    joined = ";\n".join(conn.sqls)
+    for name in (TABLE_STATUS, TABLE_SCREENS, TABLE_LAST_SCREEN):
+        assert f"CREATE TABLE IF NOT EXISTS {name}" in joined
+    # новый последний скрин: имя файла + картинка (MEDIUMBLOB)
+    last = [s for s in conn.sqls if TABLE_LAST_SCREEN in s][0]
+    assert "FileName" in last and "ScreenShot MEDIUMBLOB" in last
+    assert "PRIMARY KEY (Program_ID)" in last
+    # прежние таблицы TCH2200 не создаются
+    assert "tch2200_screen_status" not in joined
+    assert "tch2200_screen_shot" not in joined
+
+
+def test_send_status_row_writes_w2200_status():
+    """Строка статуса — INSERT в w2200_status (как UploadScreenShot у W2200)."""
+    w = _w2200_worker()
+    row = ChamberInfo(1)
+    row.running = True
+    row.set_text = "-5.00"
+    row.actual_text = "-4.99"
+    row.set_temp = -5.0
+    row.actual_temp = -4.99
+    res = ScreenResult()
+    assert w._send_status_row(row.status_row(), res, "TCH2200_004_1.png", _NOW) is True
+    sql = w.mysql_conn.sqls[0]
+    assert sql.startswith(f"INSERT INTO {TABLE_STATUS}")
+    assert "`Set`" in sql  # колонка Set — в обратных кавычках
+    params = w.mysql_conn.params[0]
+    assert params[0] == "17"        # Program_ID — ID из program_options_id
+    assert params[3] == "RUN"
+    assert params[9] == "2026-12-28 12:30:00"  # DateTime (ГГГГ-ММ-ДД — сортируемо)
+    assert w.mysql_conn.commits == 1
+
+
+def test_send_screen_row_writes_w2200_screens():
+    """Метаданные скриншота — INSERT в w2200_screens (как storeScreen у Main)."""
+    w = _w2200_worker()
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 100
+    assert w._send_screen_row(png, "TCH2200_004_1.png", _NOW,
+                               has_warning=True, has_error=False) is True
+    sql = w.mysql_conn.sqls[0]
+    assert sql.startswith(f"INSERT INTO {TABLE_SCREENS}")
+    assert "FileName" in sql and "HasWarning" in sql
+    params = w.mysql_conn.params[0]
+    assert params[2] == "TCH2200_004_1.png"
+    assert params[3] == len(png)
+    assert params[4] == "1" and params[5] == "0"
+
+
+def test_send_shot_upserts_w2200_last_screen():
+    """Последний текущий скрин — UPSERT в w2200_last_screen (имя + картинка)."""
+    w = _w2200_worker()
+    png = b"\x89PNG\r\n\x1a\n" + b"x" * 50
+    assert w._send_shot(png, "TCH2200_004_1.png", _NOW) is True
+    sql = w.mysql_conn.sqls[0]
+    assert sql.startswith(f"INSERT INTO {TABLE_LAST_SCREEN}")
+    assert "ON DUPLICATE KEY UPDATE" in sql
+    assert "`ScreenShot`=VALUES(`ScreenShot`)" in sql
+    params = w.mysql_conn.params[0]
+    # (Program_ID, Serial, IP, FileName, Size, ScreenShot, DateTime, ServerTime)
+    assert params[0] == "17"
+    assert params[1] == "004"
+    assert params[3] == "TCH2200_004_1.png"
+    assert params[5] == png
+
+
+def test_program_id_fallback_to_serial():
+    """Нет program_options_id — Program_ID = серийный номер."""
+    w = _w2200_worker()
+    w._options_id = None
+    assert w._program_id() == "004"
+    w._options_id = 42
+    assert w._program_id() == "42"
+
+
+def test_get_last_shot_reads_w2200_last_screen():
+    """После перезапуска скрин берётся из w2200_last_screen (по Program_ID)."""
+    png = b"\x89PNG\r\n\x1a\n" + b"z" * 30
+    w = _w2200_worker()
+    w.mysql_conn.row = (png,)
+    w.last_shot = None
+    w._shot_loaded_from_db = False
+    got = w.get_last_shot()
+    assert got == png
+    assert all(s.startswith(f"SELECT ScreenShot FROM {TABLE_LAST_SCREEN}")
+               for s in w.mysql_conn.sqls)

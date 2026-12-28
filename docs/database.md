@@ -69,6 +69,26 @@
 движка при старте отсутствует: `create_mysql_tables_if_not_exist` выполняет
 только CREATE TABLE и ALTER TABLE ADD COLUMN.
 
+### Скриншоты и статусы камеры — таблицы W2200 (общие с Main)
+
+Серверное отражение цикла скриншотов (`screen_sync.py`, см.
+[screenshots.md](screenshots.md)) с 2026-12-28 пишется в **те же таблицы,
+что у установок W2200** (как в JavaSync_New / Main) — одна таблица статусов
+и скринов для обоих типов синхронизации; ключ записей — `Program_ID`
+(ID из `program_options_id`, как ID клиента JavaSync):
+
+| Таблица | Содержимое |
+|---------|------------|
+| `w2200_status` | журнал статуса камер (Camera, Status RUN/STOP/NO DATA, Set/Actual, SetTemp/ActualTemp, Alarm, DateTime, ServerTime; Program_ID, IP) — читается модулем «Состояние установки W2200» портала Main (w2200.jsp/w2200Data.jsp) |
+| `w2200_screens` | журнал скриншотов: метаданные (FileName, Size, HasWarning/HasError, DateTime, ServerTime); картинки — файлы PNG (у клиента JavaSync — на диске сервера Main, у TCH2200 — локальная папка + `w2200_last_screen`) |
+| `w2200_last_screen` | **НОВАЯ**: последний текущий скрин установки (одна строка на Program_ID, обновляется) — название файла (FileName) и картинка (ScreenShot, PNG в MEDIUMBLOB). Пишут ОБА типа синхронизации (JavaSync — через сервлет UploadScreenShot на сервере Main; TCH2200 — напрямую в MySQL); Main отдаёт скрины из этой таблицы (w2200Shot.jsp), а не с диска сервера |
+
+Таблицы создаются автоматически (`screen_sync.build_status_tables`,
+CREATE IF NOT EXISTS — совпадают с миграциями Main `sql/2026-12-21_w2200_status_screens.sql`
+и `sql/2026-12-28_w2200_last_screen.sql`). Прежние таблицы
+`tch2200_screen_status` / `tch2200_screen_shot` больше не пишутся
+(старые данные остаются, можно удалить вручную).
+
 ### Конфигурация станции
 
 | Таблица | Содержимое |
