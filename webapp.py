@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import csv
+import datetime
 import io
 import logging
 import os
@@ -28,9 +29,10 @@ from urllib.parse import quote
 
 import mysql.connector
 from mysql.connector import Error as MySQLError
-from fastapi import FastAPI, Form, HTTPException, Query, Request
-from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse,
-                               RedirectResponse, StreamingResponse)
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
+                               PlainTextResponse, RedirectResponse,
+                               Response, StreamingResponse)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -42,6 +44,7 @@ from mail_logger import MailLoggingHandler, get_mail_logger, init_mail_logger
 import sql_logging
 from sync_config import create_config_tables
 from sync_service import SyncWorker, build_worker
+from screen_sync import ScreenShotWorker
 from To_msql import create_mysql_tables_if_not_exist
 
 logger = logging.getLogger(__name__)
@@ -51,9 +54,28 @@ TEMPLATES = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
 
 APP_CONFIG: dict = {}
 _worker: SyncWorker | None = None
+_screen_worker: ScreenShotWorker | None = None
 # файл настроек (используется вкладкой «Настройки» для записи;
 # задаётся в main() значением --settings)
 _settings_file: str = "settings.cfg"
+
+# ------------------------------------------------------------- страница «Файлы»
+#: Каталоги скачивания/загрузки страницы «Файлы» (SetupFileDirectory)
+FILES_DIR_KEY = "SetupFileDirectory"
+FILES_DIR_TITLE = "Файлы настройки/профили"
+#: Белый список расширений (по образцу WebFileTransfer JavaSync_New +
+#: конфигурационные базы .db станции ТЧХ2200 и файлы .occ/.acc)
+FILES_ALLOWED_EXT = {
+    "qcc", "mct", "mdl", "rpt", "set", "stp", "st8", "prn",
+    "mdb", "dat", "csv", "txt", "log",
+    "tpr", "xml", "json", "ini", "cfg", "db",
+    "zip", "rar", "7z",
+    "xls", "xlsx",
+    "png", "jpg", "jpeg", "bmp",
+    "occ", "acc",
+}
+FILES_PAGE_SIZE = 50
+FILES_MAX_UPLOAD_MB = 50
 
 # Колонки таблиц измерений/запусков в веб-интерфейсе
 MEAS_COLUMNS = [
@@ -319,6 +341,8 @@ def create_app(config: dict) -> FastAPI:
             logger.warning(f"Обзор: ошибка БД за "
                            f"{(time.perf_counter() - t0) * 1000:.0f} мс: {e}")
         ctx["worker"] = worker.status() if worker else {"alive": False}
+        screen = get_screen_worker()
+        ctx["screen"] = screen.status() if screen else None
         ctx["mail"] = mail.stats() if mail else {"enabled": False}
         logger.info(f"Обзор: страница готова за {(time.perf_counter() - t0) * 1000:.0f} мс "
                     f"(db_ok={ctx['db_ok']}, пользователь={ctx['username'] or '?'})")
@@ -327,8 +351,10 @@ def create_app(config: dict) -> FastAPI:
     @app.get("/api/status")
     async def api_status():
         worker = get_worker()
+        screen = get_screen_worker()
         mail = get_mail_logger()
         return {"worker": worker.status() if worker else {"alive": False},
+                "screen": (screen.status() if screen else {"alive": False}),
                 "mail": mail.stats() if mail else {"enabled": False},
                 "sessions": auth.active_sessions()}
 
@@ -800,6 +826,248 @@ def create_app(config: dict) -> FastAPI:
         worker.start()
         return True
 
+    # ------------------------------------------------ скриншоты (камера 1)
+    # Портировано с JavaSync_New (страница «Состояние W2200»): таблица
+    # камеры, отправка на сервер и последний аннотированный скриншот.
+    @app.get("/screen", response_class=HTMLResponse)
+    def screen_page(request: Request):
+        ctx = base_ctx(request, page="screen")
+        worker = get_screen_worker()
+        status = worker.status() if worker else None
+        # |Set-Actual| и подписи тревог считаем здесь (как w2200Page)
+        rows = []
+        if status:
+            for ch in status.get("chambers") or []:
+                diff = "—"
+                try:
+                    s = float(ch.get("SetTemp"))
+                    a = float(ch.get("ActualTemp"))
+                    diff = f"{round(abs(s - a), 1):g}"
+                except (TypeError, ValueError):
+                    pass
+                rows.append({
+                    "camera": ch.get("Camera", "1"),
+                    "status": ch.get("Status", ""),
+                    "set": ch.get("Set") or "—",
+                    "actual": ch.get("Actual") or "—",
+                    "diff": diff,
+                    "alarm": ch.get("Alarm", "OK"),
+                    "dt": ch.get("DateTime", ""),
+                })
+        ctx["screen"] = status
+        ctx["screen_rows"] = rows
+        ctx["shot"] = ({"time": status.get("last_shot_time"),
+                        "kb": status.get("last_shot_kb")}
+                       if status and status.get("has_shot") else None)
+        return TEMPLATES.TemplateResponse(request, "screen.html", ctx)
+
+    @app.get("/screen/shot.png")
+    def screen_shot_png():
+        """Последний аннотированный скриншот экрана установки (PNG)."""
+        worker = get_screen_worker()
+        png = worker.get_last_shot() if worker else None
+        if not png:
+            raise HTTPException(status_code=404,
+                                detail="Скриншот ещё не снят: цикл скриншотов не выполнялся")
+        return Response(content=png, media_type="image/png",
+                        headers={"Cache-Control": "no-store"})
+
+    @app.post("/screen/now")
+    async def screen_now(request: Request):
+        """Ручной запуск цикла скриншотов (админ)."""
+        require_admin(request)
+        worker = get_screen_worker()
+        if worker is None or not worker.trigger_now():
+            raise HTTPException(status_code=409,
+                                detail="Цикл скриншотов не запущен "
+                                       "(screenshot_enabled=0 или запуск с --no-sync)")
+        logger.info("Запуск цикла скриншотов вручную из веб-интерфейса")
+        return RedirectResponse("/screen", status_code=302)
+
+    # ---------------------------------------------------------------- файлы
+    # Скачивание и загрузка файлов каталога SetupFileDirectory (по образцу
+    # страницы «Файлы» JavaSync_New / WebFileTransfer): если каталог задан
+    # в настройках программы — файлы можно скачать, Администратор может
+    # добавлять файлы (при совпадении имени — перезапись).
+    def _files_ext(name: str) -> str:
+        i = name.rfind(".")
+        return name[i + 1:].strip().lower() if 0 < i < len(name) - 1 else ""
+
+    def _files_ext_allowed(name: str) -> bool:
+        return _files_ext(name) in FILES_ALLOWED_EXT
+
+    def _files_ext_list() -> str:
+        return ", ".join("." + e for e in sorted(FILES_ALLOWED_EXT))
+
+    def _files_safe_name(name: str | None) -> str | None:
+        """Безопасное имя файла: без разделителей пути, «..» и пустоты."""
+        if not name:
+            return None
+        s = name.strip()
+        if not s or s in (".", "..") or any(c in s for c in "/\\:\0"):
+            return None
+        return s
+
+    def _files_mime(name: str) -> str:
+        return {
+            "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+            "bmp": "image/bmp", "zip": "application/zip",
+            "rar": "application/x-rar-compressed", "7z": "application/x-7z-compressed",
+            "xls": "application/vnd.ms-excel",
+            "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "txt": "text/plain; charset=utf-8", "log": "text/plain; charset=utf-8",
+            "csv": "text/plain; charset=utf-8",
+        }.get(_files_ext(name), "application/octet-stream")
+
+    def _files_dir() -> tuple[str | None, str]:
+        """Каталог SetupFileDirectory (настройки БД -> settings.cfg -> БД).
+
+        Возвращает (путь, источник). Если каталог не задан в настройках,
+        страница «Файлы» сообщает об этом (загрузка/скачивание недоступны).
+        """
+        for w in (get_worker(), get_screen_worker()):
+            if w is not None and w.settings:
+                d = str(w.settings.get(FILES_DIR_KEY) or "").strip()
+                if d and d != "null":
+                    return d, "настройки БД (SetupFileDirectory)"
+        d = str(APP_CONFIG.get("setup_file_directory") or "").strip()
+        if d:
+            return d, "settings.cfg (setup_file_directory)"
+        try:
+            with db_conn() as conn:
+                options_id = _current_options_id(get_worker(), conn)
+                if options_id is not None:
+                    d = get_program_option(conn, options_id, FILES_DIR_KEY)
+                    if d:
+                        return d, "настройки БД (SetupFileDirectory)"
+        except MySQLError:
+            pass
+        return None, ""
+
+    @app.get("/files", response_class=HTMLResponse)
+    def files_page(request: Request, filter: str = "", offset: int = 0,
+                   upmsg: str = ""):
+        """Страница «Файлы»: список SetupFileDirectory, скачивание и загрузка."""
+        ctx = base_ctx(request, page="files")
+        ctx["upmsg"] = upmsg
+        ctx["allowed_ext"] = _files_ext_list()
+        ctx["max_upload_mb"] = FILES_MAX_UPLOAD_MB
+        ctx["dir_title"] = FILES_DIR_TITLE
+        ctx["page_size"] = FILES_PAGE_SIZE
+        directory, source = _files_dir()
+        ctx["directory"] = directory
+        ctx["source"] = source
+        rows: list[dict] = []
+        total = 0
+        start = 0
+        if directory and os.path.isdir(directory):
+            try:
+                entries = [e for e in os.scandir(directory) if e.is_file()]
+            except OSError as e:
+                entries = []
+                ctx["error"] = f"Каталог недоступен: {e}"
+            entries.sort(key=lambda e: e.stat().st_mtime, reverse=True)
+            if filter:
+                flt = filter.lower()
+                entries = [e for e in entries if flt in e.name.lower()]
+            total = len(entries)
+            start = max(0, min(offset, max(0, total - FILES_PAGE_SIZE)))
+            for e in entries[start:start + FILES_PAGE_SIZE]:
+                st = e.stat()
+                size = st.st_size
+                rows.append({
+                    "name": e.name,
+                    "size_str": (f"{size // 1024} КБ" if size >= 1024
+                                 else f"{size} байт"),
+                    "mtime": datetime.datetime.fromtimestamp(
+                        st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                    "allowed": _files_ext_allowed(e.name),
+                })
+        elif directory:
+            ctx["error"] = (f"Каталог {FILES_DIR_TITLE} недоступен: {directory}")
+        ctx["rows"] = rows
+        ctx["total"] = total
+        ctx["start"] = start
+        ctx["filter"] = filter
+        ctx["page_more"] = start + FILES_PAGE_SIZE < total
+        return TEMPLATES.TemplateResponse(request, "files.html", ctx)
+
+    @app.get("/files/download")
+    def files_download(name: str = ""):
+        """Скачивание файла из SetupFileDirectory (белый список расширений)."""
+        directory, _ = _files_dir()
+        if not directory:
+            raise HTTPException(status_code=400,
+                                detail=f"Каталог {FILES_DIR_TITLE} не настроен "
+                                       f"в настройках программы ({FILES_DIR_KEY})")
+        if not os.path.isdir(directory):
+            raise HTTPException(status_code=400,
+                                detail=f"Каталог {FILES_DIR_TITLE} недоступен: {directory}")
+        safe = _files_safe_name(name)
+        if not safe:
+            raise HTTPException(status_code=400, detail="Некорректное имя файла")
+        if not _files_ext_allowed(safe):
+            raise HTTPException(status_code=400,
+                                detail=f"Расширение файла «{safe}» не входит в список "
+                                       f"разрешённых: {_files_ext_list()}")
+        path = os.path.join(directory, safe)
+        if not os.path.isfile(path):
+            raise HTTPException(status_code=404,
+                                detail=f"Файл не найден: {safe} "
+                                       f"(каталог «{FILES_DIR_TITLE}»)")
+        logger.info(f"Скачан файл {safe} из каталога «{FILES_DIR_TITLE}» "
+                    f"({os.path.getsize(path)} байт)")
+        return FileResponse(path, filename=safe, media_type=_files_mime(safe))
+
+    @app.post("/files/upload")
+    async def files_upload(request: Request, file: UploadFile = File(...)):
+        """Загрузка файла в SetupFileDirectory (только Администратор).
+
+        При совпадении имени существующий файл перезаписывается; имя
+        берётся из multipart-имени (пути отрезаются), расширение — из
+        белого списка; максимум FILES_MAX_UPLOAD_MB МБ.
+        """
+        require_admin(request)
+        directory, _ = _files_dir()
+        if not directory:
+            raise HTTPException(status_code=400,
+                                detail=f"Каталог {FILES_DIR_TITLE} не настроен "
+                                       f"в настройках программы ({FILES_DIR_KEY})")
+        if not os.path.isdir(directory):
+            raise HTTPException(status_code=400,
+                                detail=f"Каталог {FILES_DIR_TITLE} недоступен: {directory}")
+        raw_name = file.filename or ""
+        slash = max(raw_name.rfind("/"), raw_name.rfind("\\"))
+        if slash >= 0:
+            raw_name = raw_name[slash + 1:]
+        name = _files_safe_name(raw_name)
+        if not name:
+            raise HTTPException(status_code=400, detail="Некорректное имя файла")
+        if not _files_ext_allowed(name):
+            raise HTTPException(status_code=400,
+                                detail=f"Расширение «{_files_ext(name)}» не входит "
+                                       f"в список разрешённых: {_files_ext_list()}")
+        limit = FILES_MAX_UPLOAD_MB * 1024 * 1024
+        data = await file.read(limit + 1)
+        if len(data) > limit:
+            raise HTTPException(status_code=413,
+                                detail=f"Файл больше {FILES_MAX_UPLOAD_MB} МБ")
+        existed = os.path.isfile(os.path.join(directory, name))
+        try:
+            with open(os.path.join(directory, name), "wb") as out:
+                out.write(data)
+        except OSError as e:
+            raise HTTPException(status_code=500,
+                                detail=f"Ошибка записи файла: {e}") from e
+        kb = len(data) // 1024
+        logger.info(f"{'Перезаписан' if existed else 'Загружен'} файл {name} "
+                    f"({kb} КБ) в каталог «{FILES_DIR_TITLE}»: {directory}")
+        return RedirectResponse(
+            f"/files?upmsg={quote(f'Файл {name} ({kb} КБ) '
+                                 f"{'перезаписан в' if existed else 'записан в'} "
+                                 f'каталог «Файлы настройки/профили»: {directory}')}",
+            status_code=302)
+
     return app
 
 
@@ -807,8 +1075,12 @@ def get_worker() -> SyncWorker | None:
     return _worker
 
 
+def get_screen_worker() -> ScreenShotWorker | None:
+    return _screen_worker
+
+
 def main() -> None:
-    global _worker, _settings_file
+    global _worker, _screen_worker, _settings_file
     import argparse
 
     import uvicorn
@@ -816,6 +1088,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="TCH2200: веб-интерфейс + синхронизация")
     parser.add_argument("--no-sync", action="store_true",
                         help="не запускать фоновую синхронизацию (только веб-интерфейс)")
+    parser.add_argument("--no-screenshots", action="store_true",
+                        help="не запускать цикл скриншотов (эквивалент screenshot_enabled=0)")
     parser.add_argument("--settings", default="settings.cfg", help="файл настроек")
     args = parser.parse_args()
 
@@ -860,6 +1134,18 @@ def main() -> None:
         worker.start()
         logger.info("Фоновая синхронизация запущена (интервал %s с)", worker.poll_seconds)
 
+    # цикл скриншотов TCH2200 (screen_sync.py): снимок экрана -> анализ
+    # камеры 1 -> отдельная папка TCH2200 -> отражение на сервере (MySQL)
+    if not args.no_sync and not args.no_screenshots:
+        screen_worker = ScreenShotWorker(config, args.settings)
+        if screen_worker.enabled:
+            _screen_worker = screen_worker
+            screen_worker.start()
+            logger.info("Цикл скриншотов запущен (интервал %s мин, папка %s)",
+                        screen_worker.interval_min, screen_worker.directory)
+        else:
+            logger.info("Цикл скриншотов отключён (screenshot_enabled=0)")
+
     host = str(config.get("web_host", "0.0.0.0")).strip() or "0.0.0.0"
     port = get_int(config, "web_port", 8000) or 8000
     lan_ip = get_local_ip()
@@ -879,6 +1165,8 @@ def main() -> None:
     finally:
         if _worker is not None:
             _worker.stop()
+        if _screen_worker is not None:
+            _screen_worker.stop()
         if mail is not None:
             mail.info("Остановка веб-интерфейса", f"http://{lan_ip}:{port}/ остановлен")
             mail.stop()

@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}Файлы{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Файлы</h1>
+  <span class="muted">каталог «{{ dir_title }}» (SetupFileDirectory) станции</span>
+</div>
+
+{% if upmsg %}
+<div class="alert {{ 'alert-ok' if upmsg.startswith('Файл') else 'alert-error' }}">{{ upmsg }}</div>
+{% endif %}
+
+{% if not directory %}
+<div class="panel">
+  <div class="panel-head">Каталог «{{ dir_title }}»</div>
+  <div class="muted" style="padding:8px 0">
+    Каталог не настроен в настройках программы (SetupFileDirectory) —
+    скачивание и загрузка файлов недоступны. Задайте параметр
+    SetupFileDirectory в настройках (program_options_service) или
+    setup_file_directory в settings.cfg и перезапустите веб-интерфейс.
+  </div>
+</div>
+{% else %}
+
+<div class="filters">
+  <form method="get" action="/files" class="inline-form">
+    <input type="text" name="filter" placeholder="фильтр по имени" value="{{ filter }}">
+    <button type="submit" class="btn btn-small">Найти</button>
+    {% if filter %}<a class="btn btn-ghost btn-small" href="/files">сброс</a>{% endif %}
+  </form>
+</div>
+
+<div class="panel">
+  <div class="panel-head">Каталог: {{ directory }}{% if source %} <span class="muted">— {{ source }}</span>{% endif %}</div>
+  <table class="table">
+    <thead><tr><th>Файл</th><th>Размер</th><th>Изменён</th><th></th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr>
+        <td>{{ r.name }}</td>
+        <td class="nowrap">{{ r.size_str }}</td>
+        <td class="nowrap">{{ r.mtime }}</td>
+        <td class="nowrap" style="text-align:center">
+          {% if r.allowed %}
+            <a class="btn btn-ghost btn-small" href="/files/download?name={{ r.name | urlencode }}"
+               title="Скачать файл">↓</a>
+          {% else %}
+            <span class="muted" title="Расширение не входит в список разрешённых">—</span>
+          {% endif %}
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="4" class="empty">Файлов нет (или каталог недоступен)</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if total > 0 %}
+  <div class="pager">
+    {% if start > 0 %}
+      <a class="btn btn-ghost btn-small"
+         href="/files?offset={{ [start - page_size, 0] | max }}&filter={{ filter | urlencode }}">&larr; Новее</a>
+    {% endif %}
+    <span class="pager-info">показаны {{ start + 1 }}–{{ [start + rows | length, total] | min }} из {{ total }}</span>
+    {% if page_more %}
+      <a class="btn btn-ghost btn-small"
+         href="/files?offset={{ start + page_size }}&filter={{ filter | urlencode }}">Старее &rarr;</a>
+    {% endif %}
+  </div>
+  {% endif %}
+</div>
+
+{% if is_admin %}
+<div class="panel">
+  <div class="panel-head">Загрузка файла в каталог «{{ dir_title }}»</div>
+  <form method="post" action="/files/upload" enctype="multipart/form-data" class="upload-form">
+    <div class="muted" style="margin-bottom:8px">
+      Каталог: {{ directory }} · при совпадении имени существующий файл
+      перезаписывается · разрешённые расширения: {{ allowed_ext }} ·
+      максимум {{ max_upload_mb }} МБ
+    </div>
+    <input type="file" name="file" required>
+    <button type="submit" class="btn btn-primary">Загрузить в каталог настройки</button>
+  </form>
+</div>
+{% endif %}
+{% endif %}
+{% endblock %}

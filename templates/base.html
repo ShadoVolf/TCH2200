@@ -14,6 +14,8 @@
     <a href="/" class="{{ 'active' if page == 'dashboard' else '' }}">Обзор</a>
     <a href="/measurements" class="{{ 'active' if page == 'measurements' else '' }}">Измерения</a>
     <a href="/runs" class="{{ 'active' if page == 'runs' else '' }}">Запуски</a>
+    <a href="/screen" class="{{ 'active' if page == 'screen' else '' }}">Камера</a>
+    <a href="/files" class="{{ 'active' if page == 'files' else '' }}">Файлы</a>
     <a href="/log" class="{{ 'active' if page == 'log' else '' }}">Журнал</a>
     {% if is_admin %}<a href="/settings" class="{{ 'active' if page == 'settings' else '' }}">Настройки</a>{% endif %}
   </nav>

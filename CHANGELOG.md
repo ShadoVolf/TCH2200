@@ -1,5 +1,154 @@
 # История изменений
 
+## 2026-12-28 — статусы и скрины в таблицы W2200 + последний скрин в БД
+
+Ветка `feat/w2200-status-screens-tables` (от `feat/screen-sync-setup-files`).
+Серверное отражение цикла скриншотов переведено с собственных таблиц
+`tch2200_screen_status` / `tch2200_screen_shot` на **таблицы W2200, как у
+JavaSync_New / Main** (ветки fix/setup-m-type-web-deferred-start и
+fix/setup-table-oom-w2200-serial; миграции Main
+`sql/2026-12-21_w2200_status_screens.sql` и `sql/2026-12-28_w2200_last_screen.sql`).
+
+### Изменено
+* **Статусы камеры** пишутся в `w2200_status` (INSERT, как строки
+  UploadScreenShot у W2200): Program_ID (ID из `program_options_id`, как ID
+  клиента JavaSync; при отсутствии — серийный номер), IP, Camera, Status
+  (RUN/STOP/NO DATA), Set/Actual, SetTemp/ActualTemp, Alarm, DateTime,
+  ServerTime. Формат DateTime — «ГГГГ-ММ-ДД ЧЧ:ММ:СС» (сортируется
+  строковым сравнением, читается парсером w2200Data.jsp).
+* **Метаданные каждого скриншота** пишутся в `w2200_screens` (как storeScreen
+  у Main): Program_ID, IP, FileName, Size, HasWarning/HasError, DateTime,
+  ServerTime.
+* **Последний текущий скрин пишется в БД — НОВАЯ таблица
+  `w2200_last_screen`**: название файла (FileName) и картинка (ScreenShot,
+  PNG в MEDIUMBLOB), одна строка на установку (PRIMARY KEY Program_ID),
+  перезапись `ON DUPLICATE KEY UPDATE`. Таблица общая для ОБОИХ типов
+  синхронизации: клиент JavaSync — запись на сервере Main при приёме
+  через сервлет UploadScreenShot (`W2200Status.storeScreen`, ветка
+  fix/w2200-last-screen-from-db), TCH2200 — прямая запись в MySQL.
+  Main отдаёт скрины из этой таблицы (w2200Shot.jsp), а не с диска сервера.
+* Установка TCH2200 теперь видна в модуле «Состояние установки W2200»
+  портала Main (w2200.jsp / w2200Data.jsp): статусы камер и галерея
+  скриншотов с серийным номером, ключ Program_ID совпадает со справочником
+  Program_Options_ID.
+* `get_last_shot()` (перезапуск веб-интерфейса) читает `w2200_last_screen`
+  (сначала по Program_ID, затем по Serial).
+* Очистка retention удаляет свои строки из `w2200_status` и `w2200_screens`
+  (по Program_ID, старше ScreenShotRetentionDays), файлы — как раньше.
+* Таблицы `tch2200_screen_status` / `tch2200_screen_shot` больше не
+  создаются и не пишутся; старые данные остаются (удалить можно вручную).
+
+### Тесты
+* `tests/test_screen_sync.py`: серверное отражение — фейковое
+  MySQL-соединение проверяет SQL/параметры записи в `w2200_status`,
+  `w2200_screens`, upsert в `w2200_last_screen`, создание таблиц
+  (build_status_tables), Program_ID-фолбэк, чтение последнего скрина.
+
+## 2026-12-22 — синхронизация скриншотов (камера 1) + страница «Файлы»
+
+Портировано с JavaSync_New (ветка web9-w2200-cam2-files-transfer:
+ScreenShotSync.java, W2200ScreenAnalyzer.java, WebFileTransfer.java).
+
+### Добавлено
+* **Синхронизация скриншотов экрана TCH2200** (`screen_sync.py`,
+  поток `ScreenShotWorker`), по образцу цикла скриншотов W2200:
+  * каждые `ScreenShotIntervalMin` минут (по умолчанию 5) снимается
+    полный экран (PIL.ImageGrab);
+  * анализ экрана ПО «ТНХ 2200» для **камеры 1** (на этой установке
+    камера одна): состояние процесса определяется по зелёной иконке
+    кнопок тулбара (зелёный квадрат «Остановить запуск» — «Работаем»,
+    зелёный треугольник «Дополнительный запуск» — «Стоим»), температуры
+    Actual/Set читаются из статус-бара шаблонным OCR (глифы собраны с
+    реальных скриншотов станции);
+  * скриншот аннотируется рамками и подписью
+    «CAMERA 1: Работаем · Set=… · Actual=…»;
+  * **скриншоты сохраняются в отдельную папку TCH2200** (по отношению
+    к скриншотам W2200): имя файла `TCH2200_<серийный>_<дата>_<время>.png`
+    (у W2200 — `W2200_<серийный>_…`), папка настраивается параметром
+    `ScreenShotDirectory` (по умолчанию `screenshots/TCH2200`);
+  * **отражение на сервере такое же**, как у W2200 (сервлет
+    UploadScreenShot): строки статуса камеры пишутся в MySQL
+    `tch2200_screen_status` (поля Camera/Status/Set/Actual/SetTemp/
+    ActualTemp/Alarm/DateTime — те же, что клиент W2200 отправляет на
+    сервер), последний аннотированный скриншот — в
+    `tch2200_screen_shot` (PNG, MEDIUMBLOB); таблицы создаются
+    автоматически;
+  * контроль выхода на температуру: `|Set-Actual| > dt`
+    (`TCH2200TempDT`, по умолчанию 3.0 °C) дольше `TCH2200WarnTimeMin`
+    (10 мин) — WARNING, дольше `TCH2200ErrorTimeMin` (30 мин) — ERROR
+    (почта app_warning/app_error, повторы не чаще раза в 30 мин);
+  * очистка скриншотов и строк статуса старше
+    `ScreenShotRetentionDays` (по умолчанию 7 дней, 0 — не удалять);
+  * при недоступности MySQL цикл продолжается локально (снимки
+    сохраняются в папку), серверное отражение возобновляется само.
+* **Страница «Камера»** (`/screen`) веб-интерфейса — по образцу
+  «Состояние W2200» клиента JavaSync: таблица камеры (статус, Set,
+  Actual, |Set-Actual|, тревога), панель «Отправка на сервер», последний
+  аннотированный скриншот (`/screen/shot.png`, доступен после
+  перезапуска веб-интерфейса — берётся из MySQL), автообновление 30 с,
+  кнопка «Снять сейчас» (админ, `POST /screen/now`);
+  карточка «Камера (скриншоты)» на «Обзоре», статус в `/api/status`
+  (ключ `screen`).
+* **Страница «Файлы»** (`/files`) — скачивание и загрузка файлов каталога
+  `SetupFileDirectory` (если он задан в настройках программы —
+  `program_options_service` или локальное зеркало `setup_file_directory`
+  в settings.cfg), по образцу страницы «Файлы» JavaSync_New:
+  * список файлов (имя, размер, изменён) с фильтром и постраничным
+    выводом, скачивание только разрешённых расширений (белый список:
+    профили, файлы данных, .db конфигурации, архивы, Excel, картинки);
+  * загрузка файлов — только Администратору (`POST /files/upload`,
+    multipart): имя с путём обрезается до имени файла, расширение
+    проверяется по белому списку, при совпадении имени существующий
+    файл перезаписывается, максимум 50 МБ;
+  * защита от «..» и разделителей пути при скачивании.
+* Ключ `--no-screenshots` (python webapp.py): не запускать цикл
+  скриншотов; параметр `screenshot_enabled=0` в settings.cfg — то же
+  без изменения командной строки.
+* Настройки в settings.cfg: `screenshot_enabled`, `screenshot_directory`,
+  `screenshot_interval_min`, `screenshot_temp_dt`,
+  `screenshot_warn_time_min`, `screenshot_error_time_min`,
+  `screenshot_retention_days`, `setup_file_directory` (все — локальное
+  зеркало; приоритет у настроек БД program_options_service).
+* Тесты: `tests/test_screen_sync.py` (12 шт. — синтетические экраны с той
+  же геометрией окна и шаблонами глифов, что у станции), `tests/test_web_files_screen.py` (15 шт. —
+  страница «Файлы», скачивание/загрузка, страница «Камера»).
+* Документация: [docs/screenshots.md](docs/screenshots.md).
+
+## 2026-12-20 — File_ID в измерениях tch2200_measurement_data
+
+### Исправлено
+* **Измерениям при переносе проставляется `File_ID`** (связка с записью
+  `files`, создаваемой для имени `msk_name_RunId.db` этого же запуска).
+  Ранее sync переносил измерения без привязки к files: колонка оставалась
+  NULL, и читатели, сопоставляющие измерения с файлом по File_ID
+  (DashBoard), видели 0 строк либо посторонние данные.
+* **Дозаполнение старых NULL-строк** (`backfill_measurement_file_id`):
+  после вставки измерений для каждого запуска каталога выполняется
+  идемпотентный `UPDATE tch2200_measurement_data SET File_ID=%s WHERE
+  msk_name=%s AND RunId=%s AND File_ID IS NULL` — охват по префиксу PK,
+  повторный цикл ничего не меняет.
+* **Колонка `File_ID` INTEGER(11)** добавлена в DDL новой таблицы и в
+  список автодобавляемых колонок (существующие БД получают её ALTER'ом).
+* Тесты: `tests/test_measurement_file_id.py` (5 шт.) — состав INSERT
+  и значение File_ID совпадает с files, backfill-UPDATE с верными
+  параметрами, идемпотентность повторного цикла, DDL/автосоздание.
+
+## 2026-12-19 — проверка Date_Registration и отметка PythonHTTP в WEB
+
+### Добавлено
+* **Проверка колонок `Date_Registration` и `WEB` при проверке таблицы
+  `program_options_id`** (`config_loader.load_settings`, новая функция
+  `ensure_program_options_registration`):
+  * если в колонке `Date_Registration` даты нет (NULL/пусто) — вписывается
+    текущая дата и время;
+  * в колонку `WEB` добавляется отметка `PythonHTTP` (если её там ещё нет;
+    существующее значение сохраняется — отметка дописывается через запятую);
+  * выполняется и для вновь созданной, и для найденной записи;
+  * если в базе этих колонок нет — пишется WARNING, синхронизация
+    продолжается без изменений.
+  Проверку выполняют обе версии — консольная (`To_msql.py`) и веб
+  (`sync_service.py`) — через общий `load_settings`.
+
 ## 2026-12-18 — вкладка «Настройки», почта только WARNING/ERROR, порт MySQL
 
 ### Добавлено

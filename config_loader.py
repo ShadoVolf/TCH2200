@@ -1,5 +1,6 @@
 import os
 import socket
+import datetime
 import logging
 from typing import Dict, List, Optional, Any
 import mysql.connector
@@ -53,6 +54,15 @@ DEFAULT_CONFIG = {
     # используется, когда в program_options_service параметр не задан) ---
     'run_file_directory': '',    # каталог данных партий (RunFileDirectory)
     'options_file_directory': '',  # каталог конфигурационной базы (OptionsFileDirectory)
+    'setup_file_directory': '',   # каталог файлов настройки (SetupFileDirectory, страница «Файлы»)
+    # --- Скриншоты экрана TCH2200 (screen_sync.py) ---
+    'screenshot_enabled': '1',       # включить цикл скриншотов
+    'screenshot_directory': '',       # папка истории скриншотов (ScreenShotDirectory; по умолчанию screenshots/TCH2200 — отдельно от W2200)
+    'screenshot_interval_min': '5',  # период цикла (минуты; ScreenShotIntervalMin)
+    'screenshot_temp_dt': '30',      # допуск |Set-Actual| в десятых °C (TCH2200TempDT; 30 = 3.0 °C)
+    'screenshot_warn_time_min': '10',  # минут вне допуска до WARNING (TCH2200WarnTimeMin)
+    'screenshot_error_time_min': '30',  # минут вне допуска до ERROR (TCH2200ErrorTimeMin)
+    'screenshot_retention_days': '7',  # хранение скриншотов и строк статуса (дней; ScreenShotRetentionDays)
     # --- Очистка SQLite-данных старше N дней (retention) ---
     'cleanup_enabled': '1',          # включить автоматическую очистку
     'cleanup_retention_days': '15',  # хранить данные не старше 15 дней
@@ -266,6 +276,72 @@ def create_program_options_id(mysql_conn, serial: str, ip: str, machine_type: in
     return new_id
 
 
+def ensure_program_options_registration(mysql_conn, options_id: int) -> None:
+    """Проверка колонок Date_Registration и WEB записи program_options_id.
+
+    Вызывается при проверке таблицы program_options_id (load_settings):
+    * если в колонке Date_Registration даты нет (NULL или пусто) —
+      вписывается текущая дата и время;
+    * в колонку WEB добавляется отметка ``PythonHTTP`` (если её там ещё
+      нет); существующее значение сохраняется — отметка дописывается
+      через запятую.
+
+    Проверка выполняется и для вновь созданной, и для найденной записи.
+    Отсутствие колонок Date_Registration/WEB в старой базе не прерывает
+    работу: пишется WARNING, синхронизация продолжается.
+    """
+    cursor = mysql_conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT Date_Registration, WEB FROM program_options_id WHERE ID = %s",
+            (options_id,))
+        row = cursor.fetchone()
+        if row is None:
+            logger.warning(
+                f"Запись program_options_id с ID={options_id} не найдена — "
+                "Date_Registration/WEB не проверялись")
+            return
+
+        date_reg, web = row[0], row[1]
+        web_str = str(web).strip() if web is not None else ''
+        needs_date = date_reg is None or str(date_reg).strip() == ''
+        needs_web = 'pythonhttp' not in web_str.lower()
+        if not needs_date and not needs_web:
+            return
+
+        if needs_date:
+            now_str = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            cursor.execute(
+                "UPDATE program_options_id SET Date_Registration = %s WHERE ID = %s",
+                (now_str, options_id))
+            logger.info(f"Date_Registration пуста — внесена текущая дата "
+                        f"{now_str} (program_options_id ID={options_id})")
+
+        if needs_web:
+            new_web = f"{web_str},PythonHTTP" if web_str else 'PythonHTTP'
+            cursor.execute(
+                "UPDATE program_options_id SET WEB = %s WHERE ID = %s",
+                (new_web, options_id))
+            if web_str:
+                logger.info(f"В WEB добавлена отметка PythonHTTP: "
+                            f"{new_web} (program_options_id ID={options_id})")
+            else:
+                logger.info(f"В WEB внесена отметка PythonHTTP "
+                            f"(program_options_id ID={options_id})")
+
+        mysql_conn.commit()
+    except MySQLError as e:
+        logger.warning(
+            f"Не удалось проверить Date_Registration/WEB для ID={options_id}: {e} "
+            "(возможно, в таблице program_options_id нет этих колонок)")
+        try:
+            mysql_conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        cursor.close()
+
+
 def copy_options_to_service(mysql_conn, options_id: int, type_rows: List[Dict[str, Any]]):
     """Копирует записи из program_options_type в program_options_service для данного options_id."""
     cursor = mysql_conn.cursor()
@@ -326,6 +402,10 @@ def load_settings(mysql_conn, serial: str) -> Dict[str, Any]:
             logger.warning(f"Для типа {machine_type} нет записей в program_options_type")
     else:
         logger.info(f"Найдена существующая запись в program_options_id с ID={options_id}")
+
+    # Проверка Date_Registration/WEB: если даты нет — вписываем текущую,
+    # в WEB добавляем отметку PythonHTTP (и для новой, и для найденной записи)
+    ensure_program_options_registration(mysql_conn, options_id)
 
     # Теперь всегда получаем service_rows для данного options_id
     service_rows = get_options_service(mysql_conn, options_id)

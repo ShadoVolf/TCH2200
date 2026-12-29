@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% block title %}Камера{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Состояние камеры</h1>
+  <div class="head-actions">
+    <span class="muted">скриншоты экрана установки (камера 1), обновление каждые 30&nbsp;с</span>
+    {% if is_admin %}
+    <form method="post" action="/screen/now" class="inline-form">
+      <button type="submit" class="btn">Снять сейчас</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+
+{% if not screen %}
+<div class="panel">
+  <div class="panel-head">Цикл скриншотов</div>
+  <div class="muted" style="padding:8px 0">
+    Цикл скриншотов не запущен (webapp.py запущен с --no-sync /
+    --no-screenshots или screenshot_enabled=0). Страница оживёт после
+    запуска без этих флагов.
+  </div>
+</div>
+{% else %}
+
+<div class="panel">
+  <div class="panel-head">Камера (распознавание экрана)</div>
+  <table class="table">
+    <thead><tr><th>Камера</th><th>Статус</th><th>Set</th><th>Actual</th>
+      <th>|Set-Actual|</th><th>Тревога</th><th>Время</th></tr></thead>
+    <tbody>
+    {% for r in screen_rows %}
+      <tr>
+        <td class="nowrap">Камера {{ r.camera }}</td>
+        <td>
+          {% if r.status == 'RUN' %}<span class="badge badge-ok">Работаем</span>
+          {% elif r.status == 'STOP' %}<span class="badge badge-error">Стоим</span>
+          {% else %}<span class="badge">Нет данных</span>{% endif %}
+        </td>
+        <td class="nowrap">{{ r.set }}</td>
+        <td class="nowrap">{{ r.actual }}</td>
+        <td class="nowrap">{{ r.diff }}</td>
+        <td>
+          {% if r.alarm == 'ERROR' %}<span class="badge badge-error">ERROR</span>
+          {% elif r.alarm == 'WARNING' %}<span class="badge badge-warn">WARNING</span>
+          {% else %}<span class="badge badge-ok">OK</span>{% endif %}
+        </td>
+        <td class="nowrap">{{ r.dt }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="7" class="empty">
+        {% if screen.last_cycle %}
+          Окно «ТНХ 2200» на экране не найдено (ПО камеры не запущено?) — см. журнал
+        {% else %}
+          Данных ещё нет: цикл скриншотов не выполнялся — см. журнал
+        {% endif %}
+      </td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="panel">
+  <div class="panel-head">Отправка на сервер</div>
+  <table class="kv">
+    <tr><td>Последний цикл анализа экрана</td><td>{{ screen.last_cycle or "—" }}</td></tr>
+    <tr><td>Запись статуса камеры</td>
+        <td>{{ screen.last_status_note or "ещё не выполнялась" }}</td></tr>
+    <tr><td>Отправка скриншота на сервер</td>
+        <td>{{ screen.last_shot_note or "ещё не выполнялась" }}</td></tr>
+    <tr><td>Интервал цикла</td><td>{{ screen.interval_min }} мин (ScreenShotIntervalMin)</td></tr>
+    <tr><td>Папка скриншотов (отдельная от W2200)</td><td>{{ screen.directory }}</td></tr>
+    <tr><td>Хранение</td><td>{{ screen.retention_days if screen.retention_days else "без очистки" }} дн.</td></tr>
+    <tr><td>Ошибка</td><td class="{{ 'text-error' if screen.last_error else '' }}">{{ screen.last_error or "—" }}</td></tr>
+    <tr><td>Циклов выполнено</td><td>{{ screen.cycle_count }}</td></tr>
+  </table>
+</div>
+
+<div class="panel">
+  <div class="panel-head">Последний скриншот экрана установки</div>
+  {% if shot %}
+    <a href="/screen/shot.png" target="_blank" title="Открыть в полном размере">
+      <img src="/screen/shot.png" alt="Скриншот TCH2200" class="shot-img">
+    </a>
+    <div class="muted" style="margin-top:8px">
+      Снят: {{ shot.time }} · размер {{ shot.kb }} КБ · клик открывает полноразмерный PNG
+      (аннотирован рамками и подписями статуса/температур)
+    </div>
+  {% else %}
+    <div class="muted" style="text-align:center;padding:24px 0">
+      Скриншот ещё не снят — появится после первого цикла
+      (интервал — ScreenShotIntervalMin, сейчас {{ screen.interval_min }} мин)
+    </div>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script>setTimeout(function(){window.location.reload(true);},30000);</script>
+{% endblock %}
